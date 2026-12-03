@@ -6,7 +6,8 @@ from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock, patch
 
 from llm.config import Config
-from llm.models import Message, ToolCall
+from llm.events import RefusalDeltaEvent, StreamDoneEvent
+from llm.models import Message, ToolCall, TurnOutcome
 from llm.providers.openai import OpenAIProvider, _message_to_wire, _usage
 
 
@@ -18,8 +19,8 @@ def call_fragment(index, *, id=None, name=None, args=None):
     return NS(index=index, id=id, function=NS(name=name, arguments=args))
 
 
-def chunk(*, content=None, reasoning=None, calls=None, finish=None, usage_value=None, model="returned-model", choices=True):
-    delta = NS(content=content, tool_calls=calls, reasoning_content=reasoning)
+def chunk(*, content=None, reasoning=None, refusal=None, calls=None, finish=None, usage_value=None, model="returned-model", choices=True):
+    delta = NS(content=content, tool_calls=calls, reasoning_content=reasoning, refusal=refusal)
     choice = NS(index=0, delta=delta, finish_reason=finish)
     return NS(model=model, usage=usage_value, choices=[choice] if choices else [])
 
@@ -51,6 +52,53 @@ class ProviderTests(unittest.TestCase):
     def setUp(self):
         self.provider = OpenAIProvider(Config(api_key="secret", max_tokens=50))
         self.messages = [Message(role="user", content="hello")]
+
+    def test_temperature_is_opt_in_and_can_be_unset_per_request(self):
+        for stream in (True, False):
+            self.assertNotIn("temperature", self.provider._params(self.messages, "m", None, {}, stream=stream))
+            provider = OpenAIProvider(Config(temperature=0.0))
+            self.assertEqual(provider._params(self.messages, "m", None, {}, stream=stream)["temperature"], 0.0)
+            params = provider._params(self.messages, "m", None, {"temperature": None}, stream=stream)
+            self.assertNotIn("temperature", params)
+
+    def test_legacy_functions_fail_before_sending(self):
+        client = Mock()
+        provider = OpenAIProvider(Config(), client=client)
+        for options in ({"functions": []}, {"function_call": "auto"}, {"extra_body": {"functions": []}}):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "tool_choice"):
+                provider.chat(self.messages, model="m", **options)
+        client.chat.completions.create.assert_not_called()
+
+    def test_legacy_function_response_cannot_produce_an_empty_tool_turn(self):
+        message = NS(content=None, tool_calls=None, function_call=NS(name="f", arguments="{}"))
+        result = NS(model="m", choices=[NS(message=message, finish_reason="function_call")], usage=None)
+        stream = SyncStream([chunk(finish="function_call")])
+        client = Mock()
+        client.chat.completions.create.side_effect = [result, stream]
+        provider = OpenAIProvider(Config(), client=client)
+        with self.assertRaisesRegex(ValueError, "legacy function_call"):
+            provider.chat(self.messages, model="m")
+        with self.assertRaisesRegex(ValueError, "legacy function_call"):
+            list(provider.stream(self.messages, model="m"))
+        self.assertTrue(stream.closed)
+
+    def test_refusal_survives_chat_stream_and_history(self):
+        message = NS(content=None, refusal="Not available", tool_calls=None)
+        result = NS(model="m", choices=[NS(message=message, finish_reason="stop")], usage=None)
+        stream = SyncStream([chunk(refusal="Not "), chunk(refusal="available"), chunk(finish="stop")])
+        client = Mock()
+        client.chat.completions.create.side_effect = [result, stream]
+        provider = OpenAIProvider(Config(), client=client)
+        full = provider.chat(self.messages, model="m")
+        chunks = list(provider.stream(self.messages, model="m"))
+        self.assertEqual([c.metadata["refusal"] for c in chunks[:-1]], ["Not ", "available"])
+        self.assertEqual(chunks[-1].outcome, TurnOutcome.REFUSAL)
+        for response in (full, chunks[-1].response):
+            self.assertEqual(response.content, "")
+            self.assertEqual(response.refusal, "Not available")
+            self.assertEqual(response.finish_reason, "stop")
+            self.assertEqual(response.outcome, TurnOutcome.REFUSAL)
+            self.assertEqual(_message_to_wire(response.to_message())["refusal"], "Not available")
 
     def test_sync_chat_and_tool_round_trip(self):
         call = NS(model_dump=lambda: {"id": "call1", "function": {"name": "weather", "arguments": '{"city":"北京"}'}})
@@ -125,6 +173,8 @@ class ProviderTests(unittest.TestCase):
             self.assertEqual(_message_to_wire(msg)["content"][0]["image_url"]["url"], "data:image/png;base64," + base64.b64encode(b"image").decode())
         with self.assertRaisesRegex(ValueError, "tool_call_id"):
             _message_to_wire(Message(role="tool", content="missing"))
+        with self.assertRaisesRegex(ValueError, "Images"):
+            _message_to_wire(Message(role="tool", content=[{"type": "image", "data": "YWJj"}], metadata={"tool_call_id": "1"}))
         with self.assertRaises(ValueError):
             self.provider._params(self.messages, "m", None, {"n": 2}, stream=False)
         with self.assertRaises(ValueError):
@@ -158,6 +208,33 @@ class ProviderTests(unittest.TestCase):
         self.provider._sync_client.chat.completions.create.return_value = stream
         self.assertIsNotNone(list(self.provider.stream(self.messages, model="m"))[-1].tool_calls[0].error)
 
+    def test_invalid_tool_arguments_can_be_replayed_with_error_result(self):
+        raw = '{"city":'
+        call = NS(model_dump=lambda: {"id": "call1", "function": {"name": "weather", "arguments": raw}})
+        first = NS(model="m", choices=[NS(message=NS(content=None, tool_calls=[call]), finish_reason="tool_calls")], usage=None)
+        second = NS(model="m", choices=[NS(message=NS(content="retry", tool_calls=None), finish_reason="stop")], usage=None)
+        create = Mock(side_effect=[first, second])
+        self.provider._sync_client = NS(chat=NS(completions=NS(create=create)))
+        response = self.provider.chat(self.messages, model="m")
+        self.assertIsNotNone(response.tool_calls[0].error)
+        with self.assertRaises(ValueError):
+            response.tool_calls[0].to_wire_dict()
+        history = self.messages + [response.to_message(), Message(role="tool", content="Invalid arguments", metadata={"tool_call_id": "call1"})]
+        self.provider.chat(history, model="m")
+        sent = create.call_args.kwargs["messages"]
+        self.assertEqual(sent[1]["tool_calls"][0]["function"]["arguments"], raw)
+        self.assertEqual(sent[2]["tool_call_id"], "call1")
+
+    def test_truncated_tool_fragment_keeps_content_and_finish_reason(self):
+        stream = SyncStream([chunk(content="partial", calls=[call_fragment(0, id="1")]),
+                             chunk(finish="length")])
+        self.provider._sync_client = NS(chat=NS(completions=NS(create=Mock(return_value=stream))))
+        result = list(self.provider.stream(self.messages, model="m"))
+        self.assertEqual(result[-1].response.content, "partial")
+        self.assertEqual(result[-1].response.outcome, TurnOutcome.LENGTH)
+        self.assertIsNone(result[-1].response.tool_calls)
+        self.assertTrue(stream.closed)
+
     def test_async_chat_and_stream(self):
         async def run():
             message = NS(content="answer", tool_calls=None, reasoning_content=None)
@@ -176,6 +253,20 @@ class ProviderTests(unittest.TestCase):
         coroutine = run()
         with self.assertRaises(StopIteration):
             coroutine.send(None)
+
+
+class RefusalEventTests(unittest.IsolatedAsyncioTestCase):
+    async def test_refusal_deltas_reach_the_final_message(self):
+        stream = AsyncStream([chunk(refusal="Not "), chunk(refusal="available"), chunk(finish="stop")])
+        client = NS(chat=NS(completions=NS(create=AsyncMock(return_value=stream))))
+        provider = OpenAIProvider(Config(), async_client=client)
+        events = [event async for event in provider.astream_events([Message(role="user", content="hi")], model="m")]
+        deltas = [event for event in events if isinstance(event, RefusalDeltaEvent)]
+        self.assertEqual([e.delta for e in deltas], ["Not ", "available"])
+        self.assertEqual([e.partial.metadata["refusal"] for e in deltas], ["Not ", "Not available"])
+        self.assertIsInstance(events[-1], StreamDoneEvent)
+        self.assertEqual(events[-1].message.metadata["stop_reason"], "refusal")
+        self.assertEqual(events[-1].message.metadata["refusal"], "Not available")
 
 
 if __name__ == "__main__":

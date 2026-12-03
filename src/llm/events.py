@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from .models import Message, ToolCall
 
 __all__ = [
+    "RefusalDeltaEvent",
     "StreamDoneEvent",
     "StreamErrorEvent",
     "StreamEvent",
@@ -44,6 +45,14 @@ class TextDeltaEvent(StreamEvent):
 @dataclass(frozen=True)
 class ThinkingDeltaEvent(StreamEvent):
     """思维链推理增量事件。"""
+
+    delta: str
+    partial: Message
+
+
+@dataclass(frozen=True)
+class RefusalDeltaEvent(StreamEvent):
+    """模型拒答说明的增量。"""
 
     delta: str
     partial: Message

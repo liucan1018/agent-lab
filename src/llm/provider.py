@@ -18,6 +18,24 @@ from .models import (
 class Provider(ABC):
     """各 provider 的统一接口。"""
 
+    def close(self) -> None:
+        """释放同步资源；无资源的实现可使用默认行为。"""
+
+    async def aclose(self) -> None:
+        """释放异步资源；无资源的实现可使用默认行为。"""
+
+    def __enter__(self) -> Provider:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    async def __aenter__(self) -> Provider:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.aclose()
+
     @abstractmethod
     def __init__(self, config: Config):
         """统一构造契约：所有 provider 都收 Config。"""
@@ -82,9 +100,7 @@ class Provider(ABC):
 
         默认实现：使用 StreamAccumulator 包装底层 achat_stream 原始流。
         """
-        from .stream import (  # pyright: ignore[reportMissingImports]
-            StreamAccumulator,
-        )
+        from .stream import StreamAccumulator
 
         acc = StreamAccumulator()
         events = acc.stream(

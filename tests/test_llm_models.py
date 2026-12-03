@@ -30,6 +30,13 @@ class ModelTests(unittest.TestCase):
             with self.subTest(data=data), self.assertRaises(ValidationError):
                 ToolCall.model_validate(data)
 
+    def test_only_string_raw_arguments_can_be_replayed(self):
+        call = ToolCall.model_validate(wire('{broken'))
+        self.assertTrue(call.error)
+        self.assertEqual(call.to_history_wire_dict()['function']['arguments'], '{broken')
+        with self.assertRaises(ValueError):
+            ToolCall.model_validate(wire(None)).to_history_wire_dict()
+
     def test_non_json_internal_values_and_mutation_are_rejected(self):
         with self.assertRaises(ValidationError):
             ToolCall(id='1', name='f', args={'x': float('nan')})

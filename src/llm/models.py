@@ -258,11 +258,24 @@ class ToolCall(BaseModel):
             },
         }
 
+    def to_history_wire_dict(self) -> dict[str, Any]:
+        """回放供应商返回的工具调用；不表示该调用可以执行。"""
+        if self.error is None:
+            return self.to_wire_dict()
+        if not isinstance(self.raw_arguments, str):
+            raise ValueError("Cannot replay invalid tool call without original string arguments")
+        return {
+            "id": self.id,
+            "type": "function",
+            "function": {"name": self.name, "arguments": self.raw_arguments},
+        }
+
 
 class TurnOutcome(str, Enum):
     """Provider 中立的单轮终止原因（对标 pig-llm）。"""
 
     COMPLETED = "completed"
+    REFUSAL = "refusal"
     TOOL_CALLS = "tool_calls"
     LENGTH = "length"
     CONTENT_FILTER = "content_filter"
@@ -291,16 +304,18 @@ _LENGTH_REASONS = {
 }
 _FILTER_REASONS = {"content_filter", "safety", "blocked", "recitation", "prohibited"}
 _ABORT_REASONS = {"aborted", "cancelled", "canceled", "interrupt", "interrupted"}
-_ERROR_REASONS = {"error", "failed", "failure", "provider_error"}
+_ERROR_REASONS = {"error", "failed", "failure", "provider_error", "insufficient_system_resource"}
 
 
 def normalize_finish_reason(
-    reason: str | None, has_tool_calls: bool = False
+    reason: str | None, has_tool_calls: bool = False, *, has_refusal: bool = False
 ) -> TurnOutcome:
     """归一化各厂商私有 finish_reason 为中立枚举。"""
     if reason is None:
         return TurnOutcome.UNKNOWN
     norm = reason.strip().lower().rsplit(".", maxsplit=1)[-1]
+    if norm == "refusal" or (has_refusal and (norm in _COMPLETED_REASONS or norm in _TOOL_REASONS)):
+        return TurnOutcome.REFUSAL
     if norm in _COMPLETED_REASONS:
         return TurnOutcome.TOOL_CALLS if has_tool_calls else TurnOutcome.COMPLETED
     if norm in _TOOL_REASONS:
@@ -325,6 +340,7 @@ class Response(BaseModel):
     model: str
     tool_calls: list[ToolCall] | None = None
     reasoning_content: str | None = None
+    refusal: str | None = None
     usage: dict[str, int] | None = None
     finish_reason: str | None = None
 
@@ -336,7 +352,7 @@ class Response(BaseModel):
     @property
     def outcome(self) -> TurnOutcome:
         """中立化的终止状态。"""
-        return normalize_finish_reason(self.finish_reason, bool(self.tool_calls))
+        return normalize_finish_reason(self.finish_reason, bool(self.tool_calls), has_refusal=bool(self.refusal))
 
     def to_message(
         self,
@@ -349,18 +365,15 @@ class Response(BaseModel):
         if self.finish_reason is not None:
             meta["finish_reason"] = self.finish_reason
         if self.tool_calls:
-            meta["tool_calls"] = [
-                tc.model_dump() if hasattr(tc, "model_dump") else tc
-                for tc in self.tool_calls
-            ]
+            meta["tool_calls"] = [tc.model_dump() for tc in self.tool_calls]
         if self.usage:
             meta["usage"] = self.usage
-        if self.reasoning_content:
+        if self.reasoning_content is not None:
             meta["reasoning_content"] = self.reasoning_content
-        effective_stop = stop_reason or self.outcome.value
-        if effective_stop:
-            meta["stop_reason"] = effective_stop
-        return Message(role=role, content=self.content, metadata=meta if meta else None)
+        if self.refusal is not None:
+            meta["refusal"] = self.refusal
+        meta["stop_reason"] = stop_reason or self.outcome.value
+        return Message(role=role, content=self.content, metadata=meta)
 
 
 class StreamChunk(BaseModel):
@@ -375,6 +388,10 @@ class StreamChunk(BaseModel):
 
     @property
     def outcome(self) -> TurnOutcome | None:
+        if self.response is not None:
+            return self.response.outcome
         if self.finish_reason is None and not self.tool_calls:
             return None
-        return normalize_finish_reason(self.finish_reason, bool(self.tool_calls))
+        return normalize_finish_reason(
+            self.finish_reason, bool(self.tool_calls), has_refusal=bool((self.metadata or {}).get("refusal"))
+        )
