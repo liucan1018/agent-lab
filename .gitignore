@@ -9,6 +9,14 @@ wheels/
 # Virtual environments
 .venv
 
+# Local Agent Lab state
+.agent-lab/
+.my_agent_core/
+
 .env
 .env.*
 !.env.example
+
+# Web frontend
+web/node_modules/
+web/dist/

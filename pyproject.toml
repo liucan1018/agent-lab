@@ -1,33 +1,45 @@
 [project]
 name = "agent-lab"
 version = "0.1.0"
-description = "Add your description here"
+description = "Agent Lab: modular Python agent runtime and LLM adapter layer"
 readme = "README.md"
 authors = [
     { name = "liucan", email = "3509305473@qq.com" }
 ]
 requires-python = ">=3.11"
 dependencies = [
+    "fastapi>=0.115,<1",
+    "filelock>=3,<4",
+    "httpx>=0.27,<1",
+    "jsonschema>=4.18,<5",
     "openai>=2,<4",
-    "pydantic>=2,<3",
+    "pillow>=11,<13",
+    "pydantic>=2.7,<3",
+    "pyyaml>=6,<7",
+    "referencing>=0.28.4,<1",
     "typing-extensions>=4.16.0",
+    "uvicorn>=0.32,<1",
 ]
 
 [project.scripts]
 agent-lab = "agent_lab:main"
+agent-lab-web = "agent_lab.web.server:main"
 
 [build-system]
 requires = ["uv_build>=0.12.19,<0.13.0"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-module-name = ["agent_lab", "llm"]
+module-name = ["agent_lab", "core", "llm"]
+
+[[tool.uv.index]]
+url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+default = true
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
 
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
 ]
-
-[[tool.uv.index]]
-url = "https://pypi.tuna.tsinghua.edu.cn/simple"
-default = true
