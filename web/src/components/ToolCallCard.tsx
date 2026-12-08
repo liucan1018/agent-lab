@@ -23,7 +23,7 @@ function summarizeArgs(args: Record<string, unknown>): string {
 
 const STATUS_LABELS: Record<TimelineToolCall["status"], string> = {
   running: "运行中",
-  completed: "完成",
+  completed: "已完成",
   error: "失败",
 };
 
@@ -40,8 +40,11 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({ toolCall }) => {
         onClick={() => setExpanded((v) => !v)}
       >
         <div className="tool-card-title">
-          <strong>▸ {toolCall.name}</strong>
-          {argPreview && <span className="tool-args-preview">({argPreview})</span>}
+          <span className={`tool-chevron ${expanded ? "open" : ""}`} aria-hidden="true">
+            ▸
+          </span>
+          <span className="tool-name">{toolCall.name}</span>
+          {argPreview && <span className="tool-args-preview">{argPreview}</span>}
         </div>
         <span className={`badge ${toolCall.status}`}>{STATUS_LABELS[toolCall.status]}</span>
       </button>

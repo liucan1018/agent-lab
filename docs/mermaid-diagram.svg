@@ -1,0 +1,240 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1354.6055833333332 2980.7570000000005" width="1354.6055833333332" height="2980.7570000000005" style="--bg:#18181B;--fg:#F4F4F5;--line:#71717A;--muted:#A1A1AA;--surface:#27272A;--border:#3F3F46;background:var(--bg)">
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;display=swap');
+  text { font-family: 'Inter', system-ui, sans-serif; }
+  svg {
+    /* Derived from --bg and --fg (overridable via --line, --accent, etc.) */
+    --_text:          var(--fg);
+    --_text-sec:      var(--muted, color-mix(in srgb, var(--fg) 60%, var(--bg)));
+    --_text-muted:    var(--muted, color-mix(in srgb, var(--fg) 40%, var(--bg)));
+    --_text-faint:    color-mix(in srgb, var(--fg) 25%, var(--bg));
+    --_line:          var(--line, color-mix(in srgb, var(--fg) 50%, var(--bg)));
+    --_arrow:         var(--accent, color-mix(in srgb, var(--fg) 85%, var(--bg)));
+    --_node-fill:     var(--surface, color-mix(in srgb, var(--fg) 3%, var(--bg)));
+    --_node-stroke:   var(--border, color-mix(in srgb, var(--fg) 20%, var(--bg)));
+    --_group-fill:    var(--bg);
+    --_group-hdr:     color-mix(in srgb, var(--fg) 5%, var(--bg));
+    --_inner-stroke:  color-mix(in srgb, var(--fg) 12%, var(--bg));
+    --_key-badge:     color-mix(in srgb, var(--fg) 10%, var(--bg));
+  }
+</style>
+<defs>
+  <marker id="arrowhead" markerWidth="8" markerHeight="5" refX="7" refY="2.5" orient="auto">
+    <polygon points="0 0, 8 2.5, 0 5" fill="var(--_arrow)" stroke="var(--_arrow)" stroke-width="0.75" stroke-linejoin="round" />
+  </marker>
+  <marker id="arrowhead-start" markerWidth="8" markerHeight="5" refX="1" refY="2.5" orient="auto-start-reverse">
+    <polygon points="8 0, 0 2.5, 8 5" fill="var(--_arrow)" stroke="var(--_arrow)" stroke-width="0.75" stroke-linejoin="round" />
+  </marker>
+</defs>
+<polyline class="edge" data-from="Start" data-to="CheckWire" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="443.7145833333333,76.9 443.7145833333333,124.9" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="CheckWire" data-to="ExtractFn" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="是 (外部 wire 格式)" points="398.5134166666666,350.9058333333333 398.5134166666666,432.10699999999997 314.5605833333333,432.10699999999997 314.5605833333333,512.407" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="ExtractFn" data-to="ParseArgs" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="314.5605833333333,549.307 314.5605833333333,597.307" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="ParseArgs" data-to="WireOK" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="合法 JSON 对象且值有效" points="273.9289166666666,800.4653333333333 273.9289166666666,932.2970000000001 206.211,932.2970000000001 206.211,1012.5970000000001" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="ParseArgs" data-to="WireSoft" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="非 dict/str、空串、坏 JSON、
+顶层非 dict、含 NaN/循环/非 JSON 值" points="355.19224999999994,800.4653333333333 355.19224999999994,877.097 496.60849999999994,877.097 496.60849999999994,971.697" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="CheckWire" data-to="InternalRaw" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="否 (内部格式)" points="488.91574999999995,350.90583333333336 488.91574999999995,723.897 622.3364999999999,723.897 622.3364999999999,804.197" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="WireOK" data-to="TypeCheck" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="206.21099999999998,1066.3970000000002 206.21099999999998,1078.397 554.6469999999999,1078.397 554.6469999999999,1090.397" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="WireSoft" data-to="TypeCheck" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="496.60849999999994,1042.397 496.60849999999994,1078.397 554.6469999999999,1078.397 554.6469999999999,1090.397" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="InternalRaw" data-to="TypeCheck" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="622.3364999999999,841.097 622.3364999999999,1078.397 554.6469999999999,1078.397 554.6469999999999,1090.397" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="TypeCheck" data-to="HardErr1" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="类型不匹配" points="536.0463333333332,1127.297 536.0463333333332,1231.597 368.1616666666666,1231.597 368.1616666666666,1553.9019999999998" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="TypeCheck" data-to="CheckID" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="通过" points="573.2476666666666,1127.297 573.2476666666666,1163.297 631.2861666666665,1163.297 631.2861666666665,1243.597" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="CheckID" data-to="HardErr2" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="否 (缺失或空白)" points="588.8019999999999,1456.0178333333333 588.8019999999999,1602.802 412.28374999999994,1602.802 412.2837499999999,2026.4164999999998" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="CheckID" data-to="CheckArgs" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="是" points="673.7703333333332,1456.0178333333333 673.7703333333332,1534.502 697.6382499999999,1534.502 697.6382499999999,1614.802" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="CheckArgs" data-to="HardErr3" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="失败 (如内部构造传入 NaN/object/循环)" points="647.7440833333333,1864.2728333333334 647.7440833333333,2095.2659999999996 578.3025,2095.2659999999996 578.3024999999999,2175.566" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="CheckArgs" data-to="Created" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="通过" points="747.5324166666666,1864.2728333333332 747.5324166666666,1950.167 816.9739999999999,1950.167 816.9739999999999,2026.4164999999998" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Created" data-to="ValidObj" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="error is None" points="782.6408333333331,2198.082333333333 782.6408333333331,2248.466 581.6130833333332,2248.466 581.6130833333332,2328.766" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="Created" data-to="ErrorObj" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="error is not None" points="851.3071666666665,2198.082333333333 851.3071666666665,2248.466 975.5588333333333,2248.466 975.5588333333333,2328.766" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="ValidObj" data-to="ToWire" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="581.6130833333332,2365.666 581.6130833333332,2422.116" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="ToWire" data-to="ReValidate" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="581.6130833333332,2459.016 581.6130833333332,2507.0160000000005" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="ReValidate" data-to="HardErr4" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="失败" points="533.4479166666665,2747.841833333334 533.4479166666665,2823.5570000000002 481.8005833333333,2823.5570000000002 481.80058333333324,2895.264" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="ReValidate" data-to="OutWire" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="通过" points="629.7782499999998,2747.841833333334 629.7782499999998,2823.5570000000002 681.4255833333332,2823.5570000000002 681.4255833333332,2895.264" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="ErrorObj" data-to="ErrToWire" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="975.5588333333333,2382.5660000000003 975.5588333333333,2402.3410000000003 849.9245833333332,2402.3410000000003 849.9245833333332,2631.671" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="ErrToWire" data-to="HardErr5" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="849.9245833333332,2668.571 849.9245833333332,2716.571" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="ErrorObj" data-to="ErrToHistory" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="975.5588333333333,2382.5660000000003 975.5588333333333,2402.3410000000003 1101.1930833333333,2402.3410000000003 1101.1930833333333,2422.116" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="ErrToHistory" data-to="CheckRawStr" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="1101.1930833333333,2459.016 1101.193083333333,2507.0160000000005" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="CheckRawStr" data-to="HardErr6" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="否 (如 None)" points="1058.7089166666665,2719.4368333333337 1058.7089166666665,2806.371 988.7835833333334,2806.371 988.7835833333334,2895.264" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="CheckRawStr" data-to="OutHistory" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="是 (如 '{broken')" points="1143.6772499999997,2719.4368333333337 1143.6772499999997,2806.371 1213.6025833333333,2806.371 1213.6025833333333,2895.264" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<g class="edge-label" data-from="CheckWire" data-to="ExtractFn" data-label="是 (外部 wire 格式)">
+  <rect x="260.0605833333333" y="439.10699999999997" width="108.53200000000002" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="314.3265833333333" y="454.25699999999995" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">是 (外部 wire 格式)</text>
+</g>
+<g class="edge-label" data-from="ParseArgs" data-to="WireOK" data-label="合法 JSON 对象且值有效">
+  <rect x="133.711" y="939.2970000000001" width="144.766" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="206.094" y="954.4470000000001" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">合法 JSON 对象且值有效</text>
+</g>
+<g class="edge-label" data-from="ParseArgs" data-to="WireSoft" data-label="非 dict/str、空串、坏 JSON、
+顶层非 dict、含 NaN/循环/非 JSON 值">
+  <rect x="395.10849999999994" y="884.097" width="202.978" height="44.6" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="496.59749999999997" y="906.3969999999999" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)"><tspan x="496.59749999999997" dy="-3.3000000000000007">非 dict/str、空串、坏 JSON、</tspan><tspan x="496.59749999999997" dy="14.3">顶层非 dict、含 NaN/循环/非 JSON 值</tspan></text>
+</g>
+<g class="edge-label" data-from="CheckWire" data-to="InternalRaw" data-label="否 (内部格式)">
+  <rect x="579.8364999999999" y="730.897" width="84.77200000000002" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="622.2224999999999" y="746.047" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">否 (内部格式)</text>
+</g>
+<g class="edge-label" data-from="TypeCheck" data-to="HardErr1" data-label="类型不匹配">
+  <rect x="329.16166666666663" y="1480.6019999999999" width="77.05000000000001" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="367.6866666666666" y="1495.752" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">类型不匹配</text>
+</g>
+<g class="edge-label" data-from="TypeCheck" data-to="CheckID" data-label="通过">
+  <rect x="610.2861666666665" y="1170.297" width="41.41" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="630.9911666666666" y="1185.4470000000001" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">通过</text>
+</g>
+<g class="edge-label" data-from="CheckID" data-to="HardErr2" data-label="否 (缺失或空白)">
+  <rect x="363.78374999999994" y="1949.0659999999996" width="96.65200000000002" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="412.10974999999996" y="1964.2159999999997" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">否 (缺失或空白)</text>
+</g>
+<g class="edge-label" data-from="CheckID" data-to="CheckArgs" data-label="是">
+  <rect x="682.6382499999999" y="1541.502" width="29.53" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="697.4032499999998" y="1556.652" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">是</text>
+</g>
+<g class="edge-label" data-from="CheckArgs" data-to="HardErr3" data-label="失败 (如内部构造传入 NaN/object/循环)">
+  <rect x="471.8025" y="2102.2659999999996" width="212.482" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="578.0435" y="2117.4159999999997" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">失败 (如内部构造传入 NaN/object/循环)</text>
+</g>
+<g class="edge-label" data-from="CheckArgs" data-to="Created" data-label="通过">
+  <rect x="795.9739999999999" y="1957.167" width="41.41" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="816.679" y="1972.317" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">通过</text>
+</g>
+<g class="edge-label" data-from="Created" data-to="ValidObj" data-label="error is None">
+  <rect x="541.1130833333332" y="2255.466" width="80.61400000000002" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="581.4200833333332" y="2270.616" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">error is None</text>
+</g>
+<g class="edge-label" data-from="Created" data-to="ErrorObj" data-label="error is not None">
+  <rect x="927.0588333333333" y="2255.466" width="96.65200000000002" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="975.3848333333333" y="2270.616" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">error is not None</text>
+</g>
+<g class="edge-label" data-from="ReValidate" data-to="HardErr4" data-label="失败">
+  <rect x="460.8005833333333" y="2830.5570000000002" width="41.41" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="481.5055833333333" y="2845.7070000000003" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">失败</text>
+</g>
+<g class="edge-label" data-from="ReValidate" data-to="OutWire" data-label="通过">
+  <rect x="660.4255833333332" y="2830.5570000000002" width="41.41" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="681.1305833333332" y="2845.7070000000003" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">通过</text>
+</g>
+<g class="edge-label" data-from="CheckRawStr" data-to="HardErr6" data-label="否 (如 None)">
+  <rect x="950.7835833333334" y="2813.371" width="75.86200000000001" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="988.7145833333334" y="2828.521" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">否 (如 None)</text>
+</g>
+<g class="edge-label" data-from="CheckRawStr" data-to="OutHistory" data-label="是 (如 '{broken')">
+  <rect x="1166.6025833333333" y="2813.371" width="93.08800000000002" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="1213.1465833333334" y="2828.521" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">是 (如 &#39;{broken&#39;)</text>
+</g>
+<g class="node" data-id="Start" data-label="输入数据进入 ToolCall / model_validate" data-shape="stadium">
+  <rect x="304.9205833333333" y="40" width="277.58799999999997" height="36.900000000000006" rx="18.450000000000003" ry="18.450000000000003" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="443.7145833333333" y="58.45" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">输入数据进入 ToolCall / model_validate</text>
+</g>
+<g class="node" data-id="CheckWire" data-label="_normalize_wire_dict
+(before validator)
+是 dict 且含 function 且不含 name?" data-shape="diamond">
+  <polygon points="443.7145833333333,124.90000000000003 579.3180833333333,260.50350000000003 443.7145833333333,396.107 308.1110833333333,260.50350000000003" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="443.7145833333333" y="260.50350000000003" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)"><tspan x="443.7145833333333" dy="-12.350000000000001">_normalize_wire_dict</tspan><tspan x="443.7145833333333" dy="16.900000000000002">(before validator)</tspan><tspan x="443.7145833333333" dy="16.900000000000002">是 dict 且含 function 且不含 name?</tspan></text>
+</g>
+<g class="node" data-id="ExtractFn" data-label="提取 id、function.name、function.arguments" data-shape="rectangle">
+  <rect x="162.05808333333334" y="512.407" width="305.0049999999999" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="314.5605833333333" y="530.8570000000001" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">提取 id、function.name、function.arguments</text>
+</g>
+<g class="node" data-id="ParseArgs" data-label="_parse_arguments(raw_args)
+解析并校验 JSON 值" data-shape="diamond">
+  <polygon points="314.5605833333333,597.307 436.45558333333327,719.202 314.5605833333333,841.097 192.6655833333333,719.202" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="314.5605833333333" y="719.202" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)"><tspan x="314.5605833333333" dy="-3.9000000000000012">_parse_arguments(raw_args)</tspan><tspan x="314.5605833333333" dy="16.900000000000002">解析并校验 JSON 值</tspan></text>
+</g>
+<g class="node" data-id="WireOK" data-label="产出内部字典:
+args=parsed, error=None, raw_arguments=None" data-shape="rectangle">
+  <rect x="40" y="1012.5970000000001" width="332.42199999999997" height="53.800000000000004" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="206.21099999999998" y="1039.497" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)"><tspan x="206.21099999999998" dy="-3.9000000000000012">产出内部字典:</tspan><tspan x="206.21099999999998" dy="16.900000000000002">args=parsed, error=None, raw_arguments=None</tspan></text>
+</g>
+<g class="node" data-id="WireSoft" data-label="软捕获:
+args={}, error=错误原因,
+raw_arguments=原始值" data-shape="rectangle">
+  <rect x="400.4219999999999" y="971.697" width="192.373" height="70.7" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="496.60849999999994" y="1007.047" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)"><tspan x="496.60849999999994" dy="-12.350000000000001">软捕获:</tspan><tspan x="496.60849999999994" dy="16.900000000000002">args={}, error=错误原因,</tspan><tspan x="496.60849999999994" dy="16.900000000000002">raw_arguments=原始值</tspan></text>
+</g>
+<g class="node" data-id="InternalRaw" data-label="原样交给 Pydantic 字段校验" data-shape="rectangle">
+  <rect x="513.9234999999999" y="804.197" width="216.826" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="622.3364999999999" y="822.647" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">原样交给 Pydantic 字段校验</text>
+</g>
+<g class="node" data-id="TypeCheck" data-label="TypeCheck" data-shape="rectangle">
+  <rect x="498.8449999999999" y="1090.397" width="111.604" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="554.6469999999999" y="1108.847" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">TypeCheck</text>
+</g>
+<g class="node" data-id="HardErr1" data-label="硬拒绝: 抛出 ValidationError" data-shape="rectangle">
+  <rect x="260.4896666666666" y="1553.9019999999998" width="215.34399999999997" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="368.1616666666666" y="1572.3519999999999" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">硬拒绝: 抛出 ValidationError</text>
+</g>
+<g class="node" data-id="CheckID" data-label="_nonempty_identifier
+id.strip() 和 name.strip() 均非空?" data-shape="diamond">
+  <polygon points="631.2861666666665,1243.5970000000002 758.7386666666665,1371.0495 631.2861666666665,1498.502 503.83366666666655,1371.0495" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="631.2861666666665" y="1371.0495" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)"><tspan x="631.2861666666665" dy="-3.9000000000000012">_nonempty_identifier</tspan><tspan x="631.2861666666665" dy="16.900000000000002">id.strip() 和 name.strip() 均非空?</tspan></text>
+</g>
+<g class="node" data-id="HardErr2" data-label="硬拒绝: 抛出 ValidationError" data-shape="rectangle">
+  <rect x="304.6117499999999" y="2026.4164999999998" width="215.34399999999997" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="412.2837499999999" y="2044.8664999999999" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">硬拒绝: 抛出 ValidationError</text>
+</g>
+<g class="node" data-id="CheckArgs" data-label="_valid_json_args
+_validate_json_value(args)
+(有限数值/str键/无循环/纯JSON类型)" data-shape="diamond">
+  <polygon points="697.6382499999999,1614.8020000000001 847.3207499999999,1764.4845 697.6382499999999,1914.167 547.9557499999999,1764.4845" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="697.6382499999999" y="1764.4845" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)"><tspan x="697.6382499999999" dy="-12.350000000000001">_valid_json_args</tspan><tspan x="697.6382499999999" dy="16.900000000000002">_validate_json_value(args)</tspan><tspan x="697.6382499999999" dy="16.900000000000002">(有限数值/str键/无循环/纯JSON类型)</tspan></text>
+</g>
+<g class="node" data-id="HardErr3" data-label="硬拒绝: 抛出 ValidationError" data-shape="rectangle">
+  <rect x="470.6304999999999" y="2175.566" width="215.34399999999997" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="578.3024999999999" y="2194.0159999999996" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">硬拒绝: 抛出 ValidationError</text>
+</g>
+<g class="node" data-id="Created" data-label="ToolCall 实例创建成功
+检查 call.error" data-shape="diamond">
+  <polygon points="816.9739999999999,2026.4164999999998 919.9735,2129.4159999999997 816.9739999999999,2232.4154999999996 713.9744999999999,2129.4159999999997" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="816.9739999999999" y="2129.4159999999997" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)"><tspan x="816.9739999999999" dy="-3.9000000000000012">ToolCall 实例创建成功</tspan><tspan x="816.9739999999999" dy="16.900000000000002">检查 call.error</tspan></text>
+</g>
+<g class="node" data-id="ValidObj" data-label="合法可执行的 ToolCall" data-shape="stadium">
+  <rect x="490.6135833333333" y="2328.766" width="181.99899999999997" height="36.900000000000006" rx="18.450000000000003" ry="18.450000000000003" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="581.6130833333333" y="2347.216" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">合法可执行的 ToolCall</text>
+</g>
+<g class="node" data-id="ErrorObj" data-label="带 error 的 ToolCall
+(调度层拦截，直接回传失败 ToolResult)" data-shape="stadium">
+  <rect x="828.9843333333333" y="2328.766" width="293.1489999999999" height="53.800000000000004" rx="26.900000000000002" ry="26.900000000000002" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="975.5588333333333" y="2355.666" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)"><tspan x="975.5588333333333" dy="-3.9000000000000012">带 error 的 ToolCall</tspan><tspan x="975.5588333333333" dy="16.900000000000002">(调度层拦截，直接回传失败 ToolResult)</tspan></text>
+</g>
+<g class="node" data-id="ToWire" data-label="to_wire_dict() / to_history_wire_dict()" data-shape="rectangle">
+  <rect x="453.56358333333327" y="2422.116" width="256.09899999999993" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="581.6130833333332" y="2440.566" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">to_wire_dict() / to_history_wire_dict()</text>
+</g>
+<g class="node" data-id="ReValidate" data-label="二次校验 _validate_json_value(args)
+(防止构造后篡改可变字典)" data-shape="diamond">
+  <polygon points="581.6130833333332,2507.0160000000005 726.1085833333332,2651.5115000000005 581.6130833333332,2796.0070000000005 437.1175833333332,2651.5115000000005" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="581.6130833333332" y="2651.5115000000005" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)"><tspan x="581.6130833333332" dy="-3.9000000000000012">二次校验 _validate_json_value(args)</tspan><tspan x="581.6130833333332" dy="16.900000000000002">(防止构造后篡改可变字典)</tspan></text>
+</g>
+<g class="node" data-id="HardErr4" data-label="硬拒绝: 抛出 ValueError" data-shape="rectangle">
+  <rect x="385.98458333333326" y="2895.264" width="191.63199999999998" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="481.80058333333324" y="2913.714" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">硬拒绝: 抛出 ValueError</text>
+</g>
+<g class="node" data-id="OutWire" data-label="输出标准 wire dict" data-shape="stadium">
+  <rect x="605.6165833333332" y="2895.264" width="151.618" height="36.900000000000006" rx="18.450000000000003" ry="18.450000000000003" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="681.4255833333332" y="2913.714" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">输出标准 wire dict</text>
+</g>
+<g class="node" data-id="ErrToWire" data-label="调用 to_wire_dict()" data-shape="rectangle">
+  <rect x="773.7450833333332" y="2631.671" width="152.359" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="849.9245833333332" y="2650.1209999999996" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">调用 to_wire_dict()</text>
+</g>
+<g class="node" data-id="HardErr5" data-label="硬拒绝: 抛出 ValueError
+(禁止序列化无效调用)" data-shape="rectangle">
+  <rect x="754.1085833333332" y="2716.571" width="191.63199999999998" height="53.800000000000004" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="849.9245833333332" y="2743.471" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)"><tspan x="849.9245833333332" dy="-3.9000000000000012">硬拒绝: 抛出 ValueError</tspan><tspan x="849.9245833333332" dy="16.900000000000002">(禁止序列化无效调用)</tspan></text>
+</g>
+<g class="node" data-id="ErrToHistory" data-label="调用 to_history_wire_dict()" data-shape="rectangle">
+  <rect x="1000.5605833333333" y="2422.116" width="201.265" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="1101.1930833333333" y="2440.566" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">调用 to_history_wire_dict()</text>
+</g>
+<g class="node" data-id="CheckRawStr" data-label="isinstance(raw_arguments, str)?" data-shape="diamond">
+  <polygon points="1101.193083333333,2507.0160000000005 1228.645583333333,2634.4685000000004 1101.193083333333,2761.9210000000003 973.7405833333331,2634.4685000000004" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="1101.193083333333" y="2634.4685000000004" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">isinstance(raw_arguments, str)?</text>
+</g>
+<g class="node" data-id="HardErr6" data-label="硬拒绝: 抛出 ValueError" data-shape="rectangle">
+  <rect x="892.9675833333333" y="2895.264" width="191.63199999999998" height="36.900000000000006" rx="0" ry="0" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="988.7835833333334" y="2913.714" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">硬拒绝: 抛出 ValueError</text>
+</g>
+<g class="node" data-id="OutHistory" data-label="原样回放 raw_arguments
+保持历史 tool_call_id 配对" data-shape="stadium">
+  <rect x="1112.5995833333334" y="2895.264" width="202.00599999999997" height="53.800000000000004" rx="26.900000000000002" ry="26.900000000000002" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="1213.6025833333333" y="2922.164" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)"><tspan x="1213.6025833333333" dy="-3.9000000000000012">原样回放 raw_arguments</tspan><tspan x="1213.6025833333333" dy="16.900000000000002">保持历史 tool_call_id 配对</tspan></text>
+</g>
+</svg>

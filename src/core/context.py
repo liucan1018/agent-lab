@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -408,16 +409,19 @@ class ContextManager:
         )
         tokens = estimate_tokens(view, self._ratio)
         if tokens > self.budget_threshold:
-            view = self._apply_free_layers(view)
+            view = await asyncio.to_thread(self._apply_free_layers, view)
             tokens = estimate_tokens(view, self._ratio)
         if tokens > self.budget_threshold:
             cut = self._find_cut(messages)
             if cut is not None and cut > (self._covered_count or 0):
+                retained_view = await asyncio.to_thread(
+                    self._apply_free_layers, messages[cut:]
+                )
                 compacted = await self._summarize_from_cut(
                     messages,
                     cut,
                     start=self._covered_count,
-                    retained=self._apply_free_layers(messages[cut:]),
+                    retained=retained_view,
                 )
                 if self.pending_compaction is not None:
                     return compacted
@@ -470,17 +474,27 @@ class ContextManager:
         system_msg = [messages[0]] if messages and messages[0].role == "system" else []
         tail_msgs = [Message(**d) for d in self._retained_tail]
         min_start = self._covered_count + len(tail_msgs)
-        # 优先使用尾部快照最后一条消息定位实际边界，避免历史清洗/system变动引起下标偏移。
+        # 优先按完整尾部切片在 min_start 附近定位边界，避免重复短消息反向匹配导致中间历史丢失。
         anchored_start: int | None = None
         if tail_msgs:
-            last_tail = tail_msgs[-1]
-            for idx in range(len(messages) - 1, len(system_msg) - 1, -1):
-                if messages[idx] == last_tail:
-                    anchored_start = idx + 1
-                    break
+            tail_len = len(tail_msgs)
+            if (
+                min_start >= len(system_msg) + tail_len
+                and min_start <= len(messages)
+                and messages[min_start - tail_len : min_start] == tail_msgs
+            ):
+                anchored_start = min_start
+            else:
+                best_dist: int | None = None
+                for end_idx in range(len(system_msg) + tail_len, len(messages) + 1):
+                    if messages[end_idx - tail_len : end_idx] == tail_msgs:
+                        dist = abs(end_idx - min_start)
+                        if best_dist is None or dist < best_dist:
+                            best_dist = dist
+                            anchored_start = end_idx
         start = anchored_start if anchored_start is not None else min_start
-        if start < len(messages):
-            start = max(start, _snap_cut_to_group(messages, start))
+        while start < len(messages) and messages[start].role == "tool":
+            start += 1
         newly = messages[start:] if len(messages) > start else []
         view = system_msg + [
             Message(role="user", content=SUMMARY_MESSAGE_PREFIX + self._summary)

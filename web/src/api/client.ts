@@ -8,11 +8,41 @@ import type {
 } from "../types/protocol";
 
 const API_BASE = "/api";
+const AUTH_TOKEN_STORAGE_KEY = "agent_lab_auth_token";
+
+export function getAuthToken(): string {
+  try {
+    return window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function getAuthHeaders(): Record<string, string> {
+  const token = getAuthToken().trim();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+export function setAuthToken(token: string | null): void {
+  try {
+    if (token && token.trim()) {
+      window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token.trim());
+    } else {
+      window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // 忽略存储异常
+  }
+}
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
-    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
     ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...getAuthHeaders(),
+      ...(init?.headers ?? {}),
+    },
   });
   if (!res.ok) {
     let detail = `${res.status} ${res.statusText}`;
@@ -27,6 +57,63 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
+async function consumeSseResponse(
+  res: Response,
+  onEvent: (event: AgentStreamEvent) => void,
+): Promise<void> {
+  if (!res.ok) {
+    let detail = `${res.status} ${res.statusText}`;
+    try {
+      const body = (await res.json()) as { detail?: string };
+      if (body.detail) detail = body.detail;
+    } catch {
+      // 忽略非 JSON 错误体
+    }
+    throw new Error(detail);
+  }
+
+  if (!res.body) {
+    throw new Error("Empty response stream from server.");
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+
+  const flushFrame = (rawFrame: string) => {
+    const dataLines: string[] = [];
+    for (const line of rawFrame.split(/\r?\n/)) {
+      if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) return;
+    const jsonStr = dataLines.join("\n");
+    try {
+      const parsed = JSON.parse(jsonStr) as AgentStreamEvent;
+      onEvent(parsed);
+    } catch {
+      // 忽略格式异常帧，防止单帧中断整个流
+    }
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    const frames = buffer.split(/\r?\n\r?\n/);
+    buffer = frames.pop() ?? "";
+    for (const frame of frames) {
+      if (frame.trim()) flushFrame(frame);
+    }
+  }
+
+  if (buffer.trim()) {
+    flushFrame(buffer);
+  }
+}
+
 export const apiClient = {
   getHealth: () => requestJson<HealthResponse>("/health"),
 
@@ -34,11 +121,20 @@ export const apiClient = {
 
   createSession: () => requestJson<SessionMessagesResponse>("/sessions", { method: "POST" }),
 
+  resetDraftSession: () =>
+    requestJson<SessionMessagesResponse>("/sessions/draft", { method: "POST" }),
+
   getCurrentMessages: () => requestJson<SessionMessagesResponse>("/sessions/current/messages"),
 
   resumeSession: (sessionId: string) =>
     requestJson<SessionMessagesResponse>(`/sessions/${encodeURIComponent(sessionId)}/resume`, {
       method: "POST",
+    }),
+
+  renameSession: (sessionId: string, name: string) =>
+    requestJson<SessionSummary>(`/sessions/${encodeURIComponent(sessionId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ name }),
     }),
 
   deleteSession: (sessionId: string) =>
@@ -54,7 +150,12 @@ export const apiClient = {
       body: JSON.stringify(patch),
     }),
 
-  abortChat: () => requestJson<{ status: string; running: boolean }>("/chat/abort", { method: "POST" }),
+  abortChat: (sessionId?: string) => {
+    const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+    return requestJson<{ status: string; running: boolean }>(`/chat/abort${qs}`, {
+      method: "POST",
+    });
+  },
 
   clearChat: () => requestJson<SessionMessagesResponse>("/chat/clear", { method: "POST" }),
 
@@ -77,64 +178,39 @@ export const apiClient = {
     message: string,
     onEvent: (event: AgentStreamEvent) => void,
     signal?: AbortSignal,
+    sessionId?: string,
   ): Promise<void> {
     const res = await fetch(`${API_BASE}/chat/stream`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
-      body: JSON.stringify({ message }),
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+        ...getAuthHeaders(),
+      },
+      body: JSON.stringify(sessionId ? { message, session_id: sessionId } : { message }),
       signal,
     });
+    await consumeSseResponse(res, onEvent);
+  },
 
-    if (!res.ok) {
-      let detail = `${res.status} ${res.statusText}`;
-      try {
-        const body = (await res.json()) as { detail?: string };
-        if (body.detail) detail = body.detail;
-      } catch {
-        // 忽略非 JSON 错误体
-      }
-      throw new Error(detail);
-    }
-
-    if (!res.body) {
-      throw new Error("Empty response stream from server.");
-    }
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder("utf-8");
-    let buffer = "";
-
-    const flushFrame = (rawFrame: string) => {
-      const dataLines: string[] = [];
-      for (const line of rawFrame.split(/\r?\n/)) {
-        if (line.startsWith("data:")) {
-          dataLines.push(line.slice(5).trimStart());
-        }
-      }
-      if (dataLines.length === 0) return;
-      const jsonStr = dataLines.join("\n");
-      try {
-        const parsed = JSON.parse(jsonStr) as AgentStreamEvent;
-        onEvent(parsed);
-      } catch {
-        // 忽略格式异常帧，防止单帧中断整个流
-      }
-    };
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-
-      const frames = buffer.split(/\r?\n\r?\n/);
-      buffer = frames.pop() ?? "";
-      for (const frame of frames) {
-        if (frame.trim()) flushFrame(frame);
-      }
-    }
-
-    if (buffer.trim()) {
-      flushFrame(buffer);
-    }
+  /**
+   * 断线重连或切回正在运行的会话时，订阅指定会话的实时 SSE 事件流。
+   */
+  async subscribeSessionEvents(
+    sessionId: string,
+    onEvent: (event: AgentStreamEvent) => void,
+    signal?: AbortSignal,
+    afterSeq = 0,
+  ): Promise<void> {
+    const qs = afterSeq > 0 ? `?after_seq=${afterSeq}` : "";
+    const res = await fetch(
+      `${API_BASE}/sessions/${encodeURIComponent(sessionId)}/events${qs}`,
+      {
+        method: "GET",
+        headers: { Accept: "text/event-stream", ...getAuthHeaders() },
+        signal,
+      },
+    );
+    await consumeSseResponse(res, onEvent);
   },
 };

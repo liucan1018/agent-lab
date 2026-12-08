@@ -29,6 +29,14 @@ from llm.models import Message
 ApprovalPolicyLiteral = Literal["auto", "safe", "ask"]
 
 
+class PendingApprovalInfo(BaseModel):
+    approval_id: str
+    session_id: str
+    tool_name: str
+    args: dict[str, Any] = Field(default_factory=dict)
+    timestamp: float
+
+
 class HealthResponse(BaseModel):
     status: Literal["ok"] = "ok"
     workspace: str
@@ -37,17 +45,25 @@ class HealthResponse(BaseModel):
     approval: ApprovalPolicyLiteral
     enable_shell: bool
     max_turns: int
-    session_id: str
+    session_id: str | None = None
     running: bool
     tool_count: int
     providers: list[str] = Field(default_factory=list)
+    running_sessions: list[str] = Field(default_factory=list)
+    pending_approvals: list[PendingApprovalInfo] = Field(default_factory=list)
 
 
 class SessionSummary(BaseModel):
     id: str
+    name: str | None = None
     created_at: str
     entries: int
     is_active: bool = False
+    is_running: bool = False
+
+
+class SessionRenameRequest(BaseModel):
+    name: str = Field(default="", max_length=120)
 
 
 class ToolInfo(BaseModel):
@@ -78,12 +94,14 @@ class TimelineMessage(BaseModel):
 
 
 class SessionMessagesResponse(BaseModel):
-    session_id: str
+    session_id: str | None = None
     messages: list[TimelineMessage] = Field(default_factory=list)
+    event_seq: int = 0
 
 
 class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1)
+    session_id: str | None = None
 
 
 class ApprovalDecisionRequest(BaseModel):
@@ -320,7 +338,10 @@ def serialize_agent_event(event: Event) -> dict[str, Any] | None:
 
 
 def format_sse(payload: dict[str, Any]) -> str:
-    """将统一事件字典格式化为标准 SSE 数据帧。"""
+    """将统一事件字典格式化为标准 SSE 数据帧（携带可选事件序列号 id 供断线重连）。"""
     event_type = payload.get("type", "message")
     body = json.dumps(payload, ensure_ascii=False)
+    seq = payload.get("seq")
+    if isinstance(seq, int):
+        return f"event: {event_type}\ndata: {body}\nid: {seq}\n\n"
     return f"event: {event_type}\ndata: {body}\n\n"

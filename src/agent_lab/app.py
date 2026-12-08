@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import os
 from collections.abc import AsyncIterator, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from core.agent import Agent
+from core.agent import Agent, AgentConfig
 from core.ecosystem import AgentEcosystem
 from core.events import Event
 from core.hooks import ToolCallHook
@@ -94,6 +94,7 @@ class CodingAssistant:
         ecosystem: AgentEcosystem | None = None,
         extra_tools: Sequence[Tool] = (),
         confirm_fn: ConfirmFn | None = None,
+        lazy_session: bool = False,
     ) -> None:
         self.config = config or CodingAssistantConfig()
         self.workspace = Path(self.config.workspace).resolve()
@@ -105,6 +106,11 @@ class CodingAssistant:
             self.session = session
         elif self.config.session_id:
             self.session = self.session_store.open(self.config.session_id)
+        elif lazy_session:
+            self.session = Session(
+                path=self.session_store.root / ".draft.jsonl",
+                workspace=self.workspace,
+            )
         else:
             self.session = self.session_store.create()
 
@@ -113,7 +119,14 @@ class CodingAssistant:
         self._confirm_fn = confirm_fn
         self.agent = self._build_agent(self.session)
 
-    def _build_agent(self, session: Session) -> Agent:
+    def create_agent_for_session(
+        self,
+        session: Session,
+        *,
+        confirm_fn: ConfirmFn | None = None,
+    ) -> Agent:
+        """基于当前产品配置为指定 Session 构建独立的 Agent 运行时实例。"""
+        effective_confirm_fn = self._confirm_fn if confirm_fn is None else confirm_fn
         tools = create_coding_tools(self.workspace, enable_shell=self.config.enable_shell)
         tools.extend(self._extra_tools)
         system_prompt = build_coding_system_prompt(
@@ -124,7 +137,7 @@ class CodingAssistant:
         hooks: list[tuple[type, Callable[..., Any]]] = []
         if self.config.approval != "auto":
             hooks.append(
-                (ToolCallHook, make_approval_hook(self.config.approval, self._confirm_fn))
+                (ToolCallHook, make_approval_hook(self.config.approval, effective_confirm_fn))
             )
         ecosystem = (
             self._ecosystem
@@ -135,14 +148,31 @@ class CodingAssistant:
             llm=self.llm,
             tools=tools,
             session=session,
-            system_prompt=system_prompt,
-            context_budget=self.config.context_budget,
-            model=self.config.model,
-            extension_dirs=self.config.extension_dirs or None,
-            hooks=hooks,
-            max_turns=self.config.max_turns,
-            ecosystem=ecosystem,
+            config=AgentConfig(
+                system_prompt=system_prompt,
+                context_budget=self.config.context_budget,
+                model=self.config.model,
+                extension_dirs=self.config.extension_dirs or None,
+                hooks=hooks,
+                max_turns=self.config.max_turns,
+                ecosystem=ecosystem,
+            ),
         )
+
+    def _build_agent(self, session: Session) -> Agent:
+        return self.create_agent_for_session(session)
+
+    def set_confirm_fn(self, confirm_fn: ConfirmFn | None) -> None:
+        """更新交互式审批回调并重建当前会话的 Agent 实例。"""
+        self._confirm_fn = confirm_fn
+        self.agent = self.create_agent_for_session(self.session)
+
+    def update_config(self, **updates: Any) -> CodingAssistantConfig:
+        """原子更新产品配置并重建当前会话的 Agent 实例。"""
+        if updates:
+            self.config = replace(self.config, **updates)
+            self.agent = self.create_agent_for_session(self.session)
+        return self.config
 
     @property
     def model_name(self) -> str:
@@ -199,7 +229,8 @@ class CodingAssistant:
         return self.agent.registry.list()
 
     async def aclose(self) -> None:
-        """释放由产品层创建的底层 LLM 连接资源。"""
+        """释放扩展、后台作业及由产品层创建的底层 LLM 连接资源。"""
+        await self.agent.aclose()
         if self._owns_llm:
             aclose = getattr(self.llm, "aclose", None)
             if callable(aclose):

@@ -102,8 +102,8 @@ class AuthManager:
             data = json.loads(self.auth_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return AuthStore()
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-            raise AuthStoreError("Unable to read or parse the credential store") from exc
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            raise AuthStoreError("Unable to read or parse the credential store") from None
         if not isinstance(data, dict):
             raise AuthStoreError("Invalid credential store format")
         providers = data.get("providers", {})
@@ -214,6 +214,8 @@ class AuthManager:
             if not isinstance(credential, OAuthCredential):
                 raise KeyError("OAuth credential profile does not exist")
             if expected_access is not None and credential.access.get_secret_value() != expected_access:
+                if not credential.is_expired():
+                    return credential
                 raise AuthStoreError("OAuth credential changed during refresh; resolve it again")
             updated = refresh_google_token(credential)
             store.providers[provider][profile_name] = updated

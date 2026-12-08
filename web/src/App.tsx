@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { ChatTimeline } from "./components/ChatTimeline";
 import { Composer } from "./components/Composer";
 import { Sidebar } from "./components/Sidebar";
@@ -21,6 +21,13 @@ export const App: React.FC = () => {
     window.localStorage.setItem("agent-lab-theme", theme);
   }, [theme]);
 
+  const activeSessionTitle = useMemo(() => {
+    const sid = store.health?.session_id;
+    if (!sid) return "新对话";
+    const found = store.sessions.find((s) => s.id === sid);
+    return found?.name || sid;
+  }, [store.health?.session_id, store.sessions]);
+
   return (
     <div className="app-shell">
       <Sidebar open={sidebarOpen} store={store} onClose={() => setSidebarOpen(false)} />
@@ -29,6 +36,7 @@ export const App: React.FC = () => {
         <TopBar
           sidebarOpen={sidebarOpen}
           onToggleSidebar={() => setSidebarOpen((v) => !v)}
+          sessionTitle={activeSessionTitle}
           health={store.health}
           isStreaming={store.isStreaming}
           theme={theme}
@@ -41,7 +49,7 @@ export const App: React.FC = () => {
           <div className="notice-stack">
             {store.connectionError && (
               <div className="notice-bar error">
-                <span>无法连接后端服务：{store.connectionError}（请确认已启动 `agent-lab-web`）</span>
+                <span>无法连接后端服务：{store.connectionError}（请确认已启动 agent-lab-web）</span>
                 <button
                   type="button"
                   className="btn btn-ghost"
@@ -56,11 +64,14 @@ export const App: React.FC = () => {
                 <span>{n.text}</span>
                 <button
                   type="button"
-                  className="btn btn-ghost"
-                  style={{ padding: "1px 6px" }}
+                  className="icon-btn"
+                  style={{ width: 22, height: 22 }}
                   onClick={() => store.dismissNotice(n.id)}
+                  title="关闭提示"
                 >
-                  ✕
+                  <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                    <path d="M4 4l8 8M12 4l-8 8" />
+                  </svg>
                 </button>
               </div>
             ))}
@@ -70,11 +81,13 @@ export const App: React.FC = () => {
         <ChatTimeline
           messages={store.messages}
           pendingApprovals={store.pendingApprovals}
+          workspace={store.health?.workspace}
           onQuickPrompt={(prompt) => void store.sendMessage(prompt)}
           onDecideApproval={(id, approved) => void store.decideApproval(id, approved)}
         />
 
         <Composer
+          health={store.health}
           isStreaming={store.isStreaming}
           disabled={!store.health || store.isLoading}
           onSend={(text) => void store.sendMessage(text)}

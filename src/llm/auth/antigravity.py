@@ -102,8 +102,8 @@ class AntigravityAuthResolver:
                 continue
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-                raise AuthStoreError("Unable to read Antigravity credential file") from exc
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                raise AuthStoreError("Unable to read Antigravity credential file") from None
             if not isinstance(data, dict):
                 raise AuthStoreError("Invalid Antigravity credential file")
             for provider in ("antigravity", "google-antigravity"):
@@ -159,8 +159,8 @@ class AntigravityAuthResolver:
                     entry["expires_at"] = updated.expires
                 atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
                 return _from_oauth(updated, path, provider=current.provider)
-            except (OSError, UnicodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
-                raise AuthStoreError("Unable to update Antigravity credential file") from exc
+            except (OSError, UnicodeError, json.JSONDecodeError, KeyError, TypeError):
+                raise AuthStoreError("Unable to update Antigravity credential file") from None
 
     def get_valid_credentials(self) -> AntigravityCredentials:
         credentials = self.resolve_credentials()

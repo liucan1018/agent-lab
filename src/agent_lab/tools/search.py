@@ -9,8 +9,8 @@ from pathlib import Path
 from core.tools import Tool, tool
 
 from ._workspace import (
-    is_ignored_path,
     is_probably_binary,
+    iter_workspace_files,
     read_text_safely,
     resolve_workspace_path,
     to_relative_posix,
@@ -51,13 +51,11 @@ def make_grep_tool(workspace: Path) -> Tool:
             raise ValueError(f"Invalid regular expression '{pattern}': {exc}") from exc
 
         limit = max(1, min(max_results, MAX_GREP_MATCHES))
-        files = [target] if target.is_file() else sorted(p for p in target.rglob("*") if p.is_file())
+        files = [target] if target.is_file() else iter_workspace_files(workspace, target)
 
         hits: list[str] = []
         truncated = False
         for file_path in files:
-            if file_path != target and is_ignored_path(workspace, file_path):
-                continue
             rel = to_relative_posix(workspace, file_path)
             if glob and not (fnmatch.fnmatch(file_path.name, glob) or fnmatch.fnmatch(rel, glob)):
                 continue

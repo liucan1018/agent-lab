@@ -41,6 +41,7 @@ flowchart TD
 各层职责边界：
 - **`llm` 层**：负责模型配置、统一消息/内容模型、OpenAI 与 DeepSeek 的 Chat Completions 协议转换、流式事件聚合以及凭据/OAuth 管理。该层无会话状态，也不感知 Agent 循环。
 - **`core` 层**：负责 Agent 生命周期、事件广播、Hook 拦截、ReAct + Steer + Follow-up 双层调度、工具校验与执行、上下文预算与摘要压缩、JSONL 会话树持久化，以及插件/技能/子代理/记忆/任务看板生态。
+- **`agent_lab` 与 `web` 层**：编码助手产品层，包含工作区文件/检索/Shell 工具集（`agent_lab.tools`）、审批门禁（`agent_lab.approval`）、交互式 CLI（`agent_lab.cli`）、按 `session_id` 隔离运行态的 FastAPI/SSE 后端（`agent_lab.web`）以及对应的 React 前端（`web/`）。
 - **`eval` 层**：基于 `Agent.prompt_stream()` 驱动 τ-bench Retail 基准回放与在线消融评测，对比 `full` / `rolling` / `epoch` 三种上下文策略。
 
 ---
@@ -135,7 +136,7 @@ sequenceDiagram
 
 - 批次内**所有**工具均已注册且 `is_parallel_safe == True` 时，`ToolRegistry.execute_batch` 使用 `asyncio.gather` 并发执行，任一取消或异常时收敛所有未完成任务。
 - 只要批次中包含任一未知工具或 `is_parallel_safe == False` 的工具，**整批严格按模型输出顺序串行执行**，并在每步前检查取消状态。
-- 同步工具运行在线程池（`run_in_executor`）中。若同步写工具因超时或取消脱离当前轮次但工作线程仍在后台运行，`Tool` 与 `ToolRegistry._unfinished_writes` 会持续追踪该未完成工作线程，在线程退出前阻止同名工具（哪怕被注销后重新注册）被再次调用。
+- 同步工具运行在线程池（`run_in_executor`）中。若同步写工具因超时或取消脱离当前轮次但工作线程仍在后台运行，`Tool` 与 `ToolRegistry._unfinished_writes` 会持续追踪该未完成工作线程，在线程退出前作为注册表级写屏障阻止后续工具调用（哪怕原工具已被注销或替换），防止并发读写破坏共享状态。
 
 ### 4.2 历史清洗与三阶段修复（`core/tool_history.py`）
 
@@ -166,11 +167,12 @@ sequenceDiagram
 `core/session/` 将会话建模为带父子指针的 DAG（`SessionTree`），序列化为每行一条 JSON 对象的 JSONL 文件：
 
 - **文件格式**：首行为 `SessionInfoEntry`（兼容 `SessionHeaderEntry`），记录 `current_id`、`root_id`、`compaction_floor` 等会话元数据；后续每行为带 `id` 和 `parent_id` 的多态 `SessionEntry`。
-- **分支与回退**：`rewind(entry_id)` 仅移动 `current_id` 指针（不可早于 `compaction_floor`），不删除原有分支；`add_summary_cache()` 追加 `CompactionEntry` 并更新 `compaction_floor`，不改变 `current_id`。
-- **并发与崩溃安全**：
+- **分支与回退**：`rewind(entry_id)` 仅移动 `current_id` 指针（不可早于 `compaction_floor`）并追加一条 `LeafEntry`，不删除原有分支；`add_summary_cache()` 追加 `CompactionEntry` 并更新 `compaction_floor`，不改变 `current_id`。
+- **增量追加与崩溃安全**：
   - `Session.load()` 计算文件全文 SHA-256 存入 `_revision`（新建会话为 `None`）。
-  - 每次写操作通过 `_edit()` 获取 `.{name}.lock` 跨进程文件锁，先校验磁盘当前 SHA-256 与 `_revision` 一致（否则抛出 `SessionConflictError`），再写入同目录临时文件、`fsync` 并原子 `os.replace`（含 Windows 瞬态权限冲突重试）；若中途失败则完整回滚内存状态。
+  - 每次写操作通过 `_edit()` 获取 `.{name}.lock` 跨进程文件锁并校验磁盘当前 SHA-256 与 `_revision` 一致（否则抛出 `SessionConflictError`）：常规 `add_message()`、`add_summary_cache()`、`rewind()` 与普通 `append_entry()` 先在内存序列化再以 `O(1)` 方式 `O_APPEND` 追加至文件末尾并 `fsync`；新建文件、`save()` 与 `reset()` 则写入同目录临时文件、`fsync` 并原子 `os.replace`（含 Windows 瞬态权限冲突重试）；中途失败完整回滚内存状态。
   - 加载时允许容忍崩溃导致的撕裂尾行，但非尾行损坏会抛出 `ValueError`。
+  - `SessionStore.delete()` 删除 `.jsonl` 时同步清理 `.lock`、`tool-results/<filename>/` 及归属该会话的 `subagents/` 子代理会话。
 - **图片 Assets**：消息中的 Base64 图片在落盘时按内容 SHA-256 存入 `<session_dir>/images/<sha256>.<ext>`，JSONL 中仅保留 `asset_path` 与尺寸/摘要元数据；读取与 `fork` 时透明水合回 Base64。
 - **目录约定**：新会话默认写入 `<workspace>/.agent-lab/sessions/`；`SessionStore` 同时读取 `<workspace>/.my_agent_core/sessions/`，确保旧版会话可无缝打开、分叉与删除。
 
@@ -182,7 +184,7 @@ sequenceDiagram
 
 1. **Plugins（`PluginManager`）**：默认扫描 `<workspace>/.agents/plugins`，兼容 Claude Code 插件清单结构（`.claude-plugin/plugin.json` 等），提取插件携带的技能与子代理目录。
 2. **Skills（`SkillManager`）**：扫描 `<workspace>/.agents/skills` 与插件技能目录中的 `SKILL.md`，以 `<available_skills>` 注入提示词，支持 `agent.invoke_skill()` 按名调用。
-3. **Subagents（`SubagentManager` & `SubagentTaskManager`）**：扫描 `<workspace>/.agents/agents` 与插件代理目录中的 `*.md`，注册内置 `task` 工具。子代理在隔离的 `subagents/agent-<id>-<uuid>.jsonl` 会话中运行，使用 `AgentEcosystem.empty()` 隔离生态并过滤掉 `task`/`memory`/`todo` 工具，取消信号与父 Agent 联动。
+3. **Subagents（`SubagentManager` & `SubagentTaskManager`）**：扫描 `<workspace>/.agents/agents` 与插件代理目录中的 `*.md`，注册内置 `task` 工具。子代理在隔离的 `subagents/agent-<id>-<uuid>.jsonl` 会话中运行，使用 `AgentEcosystem.empty()` 隔离生态并过滤掉 `task`/`memory`/`todo` 工具，自动继承父 Agent 的 `ToolCallHook`/`ToolResultHook` 安全门禁与重试策略，取消信号与父 Agent 联动。
 4. **Memory（`MemoryStore`）**：当显式传入 `memory_dir` 或 `.agent-lab/memory`（兼容 `.my_agent_core/memory`）已存在时启用，启动时冻结 `MEMORY.md`/`USER.md` 快照注入 `<MEMORY_CONTEXT>` 并注册 `memory` 工具。
 5. **TaskStore（`TaskStore` & `TaskGuardHook`）**：当显式传入 `task_store` 或 `.agent-lab/tasks.json` 已存在时启用，注册 `todo` 工具，并通过 `TaskGuardHook` 在无工具调用结束轮次时提醒尚未完成的 `in_progress` 任务。
 6. **Extensions（`ExtensionManager`）**：**不自动探测默认目录**，仅在显式传入 `extension_dirs` 时于首次 `initialize()` 加载其中的 Python 扩展，通过 `ExtensionAPI` 注册事件监听、Hooks、工具与命令。

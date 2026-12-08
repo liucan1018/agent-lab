@@ -25,15 +25,16 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message }) => {
   return (
     <div className="msg-row assistant">
       <div className="msg-bubble">
-        <div className="msg-role-label">
-          {message.role === "system" ? "System" : "Assistant"}
+        <div className="msg-assistant-header">
+          <span className="msg-assistant-avatar" aria-hidden="true">
+            <svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M5 4.5L1.8 8 5 11.5M11 4.5L14.2 8 11 11.5" />
+            </svg>
+          </span>
+          <span>{message.role === "system" ? "System" : "Agent Lab"}</span>
         </div>
+
         <ThinkingBlock reasoning={message.reasoning} />
-        {message.content ? (
-          <MarkdownView text={message.content} />
-        ) : !hasVisibleBody ? (
-          <span style={{ color: "var(--text-muted)", fontSize: 12 }}>思考中...</span>
-        ) : null}
 
         {message.tool_calls.length > 0 && (
           <div className="tool-list">
@@ -42,6 +43,15 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message }) => {
             ))}
           </div>
         )}
+
+        {message.content ? (
+          <MarkdownView text={message.content} />
+        ) : !hasVisibleBody ? (
+          <span className="msg-thinking-indicator">
+            <span className="status-dot busy" />
+            正在思考...
+          </span>
+        ) : null}
       </div>
     </div>
   );

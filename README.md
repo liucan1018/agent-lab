@@ -107,22 +107,23 @@ agent-lab/
 ├── src/
 │   ├── agent_lab/             # CLI 入口（agent-lab）
 │   ├── core/                  # Agent 运行时、循环、上下文、工具、会话与生态
-│   │   ├── session/           # JSONL 分支树存储、乐观锁与图片资产
-│   │   ├── tools/             # @tool 装饰器、校验、截断与内置工具（todo / task）
-│   │   └── checks/            # 核心运行时自检测试套件
+│   │   ├── loop/              # 双层循环（cancel / model_turn / tool_turn / runner）
+│   │   ├── session/           # JSONL 分支树（O_APPEND + LeafEntry）、乐观锁与图片资产
+│   │   └── tools/             # @tool 装饰器、校验、截断与内置工具（todo / task）
 │   └── llm/                   # 统一 LLM 门面、消息模型与流式聚合
 │       ├── providers/         # OpenAI / DeepSeek 适配器与注册表
 │       └── auth/              # 多 Profile 凭据库、OAuth 刷新与配额查询
 ├── eval/                      # τ-bench Retail 长程上下文评测与消融实验
-└── tests/                     # 单元、Provider、流式、认证与回归测试
+├── web/                       # React + TypeScript 前端工作台
+└── tests/                     # 单元测试（含 tests/core/ 核心运行时套件、Provider、Web 与回归测试）
 ```
 
 ## 本地验证
 
-所有单元测试、核心自检与追踪示例均基于本地模拟与临时目录，可离线运行：
+所有单元测试与追踪示例均基于本地模拟与临时目录，可离线运行：
 
 ```powershell
-uv run --locked --offline pytest -q tests src/core/checks
+uv run --locked --offline pytest -q tests
 uv run --locked --offline python -X utf8 docs/examples/trace_tool_flow.py
 ```
 

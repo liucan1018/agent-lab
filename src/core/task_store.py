@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -51,45 +52,60 @@ class TaskStore:
         self.store_dir.mkdir(parents=True, exist_ok=True)
         return FileLock(str(self.file_path.with_suffix(".lock")), timeout=10)
 
+    def _load_from_disk_unlocked(self) -> None:
+        if not self.file_path.exists():
+            return
+        try:
+            data = json.loads(self.file_path.read_text(encoding="utf-8"))
+            loaded: dict[str, TaskItem] = {}
+            for item in data.get("tasks", []):
+                task = TaskItem(**item)
+                loaded[task.id] = task
+            self._next_id = data.get("next_id", 1)
+            self.tasks = loaded
+        except (json.JSONDecodeError, OSError, TypeError, ValueError):
+            # 损坏文件或空文件容错，保留现有状态
+            pass
+
     def _load_from_disk(self) -> None:
         if not self.file_path.exists():
             return
         with self._lock():
-            if not self.file_path.exists():
-                return
+            self._load_from_disk_unlocked()
+
+    def _save_to_disk_unlocked(self) -> None:
+        payload = {
+            "next_id": self._next_id,
+            "tasks": [asdict(t) for t in self.tasks.values()],
+        }
+        content = json.dumps(payload, ensure_ascii=False, indent=2)
+        fd, tmp_path = tempfile.mkstemp(dir=self.store_dir, prefix="tasks_", suffix=".tmp")
+        try:
             try:
-                data = json.loads(self.file_path.read_text(encoding="utf-8"))
-                self._next_id = data.get("next_id", 1)
-                for item in data.get("tasks", []):
-                    task = TaskItem(**item)
-                    self.tasks[task.id] = task
-            except (json.JSONDecodeError, OSError, TypeError, ValueError):
-                # 损坏文件或空文件容错，保留初始空状态
-                pass
+                handle = os.fdopen(fd, "w", encoding="utf-8")
+            except Exception:
+                os.close(fd)
+                raise
+            with handle as f:
+                f.write(content)
+                f.flush()
+                os.fsync(f.fileno())
+            for delay in (0.02, 0.04, 0.08, None):
+                try:
+                    os.replace(tmp_path, self.file_path)
+                    break
+                except PermissionError as exc:
+                    if delay is None or getattr(exc, "winerror", None) not in (5, 32):
+                        raise
+                    time.sleep(delay)
+        except Exception:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            raise
 
     def _save_to_disk(self) -> None:
         with self._lock():
-            payload = {
-                "next_id": self._next_id,
-                "tasks": [asdict(t) for t in self.tasks.values()],
-            }
-            content = json.dumps(payload, ensure_ascii=False, indent=2)
-            fd, tmp_path = tempfile.mkstemp(dir=self.store_dir, prefix="tasks_", suffix=".tmp")
-            try:
-                try:
-                    handle = os.fdopen(fd, "w", encoding="utf-8")
-                except Exception:
-                    os.close(fd)
-                    raise
-                with handle as f:
-                    f.write(content)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(tmp_path, self.file_path)
-            except Exception:
-                if os.path.exists(tmp_path):
-                    os.remove(tmp_path)
-                raise
+            self._save_to_disk_unlocked()
 
     def _depends_on(self, task_id: str, target_id: str) -> bool:
         """检查 task_id 是否传递性依赖于 target_id。"""
@@ -114,33 +130,34 @@ class TaskStore:
         metadata: dict | None = None,
         blocked_by: list[str] | None = None,
     ) -> TaskItem:
-        """创建新任务，自动分配递增 ID。"""
+        """创建新任务，自动分配递增 ID（锁内读-改-写，防止跨进程覆盖）。"""
         sub = subject.strip()
         if not sub:
             raise ValueError("Task subject cannot be empty")
-        task_id = f"task_{self._next_id}"
-        self._next_id += 1
+        with self._lock():
+            self._load_from_disk_unlocked()
+            valid_blocked_by: list[str] = []
+            if blocked_by:
+                for dep in blocked_by:
+                    if dep not in self.tasks:
+                        raise KeyError(f"Dependency task '{dep}' not found")
+                    if dep not in valid_blocked_by:
+                        valid_blocked_by.append(dep)
 
-        valid_blocked_by: list[str] = []
-        if blocked_by:
-            for dep in blocked_by:
-                if dep not in self.tasks:
-                    raise KeyError(f"Dependency task '{dep}' not found")
-                if dep not in valid_blocked_by:
-                    valid_blocked_by.append(dep)
-
-        task = TaskItem(
-            id=task_id,
-            subject=sub,
-            description=description,
-            status="pending",
-            active_form=active_form,
-            blocked_by=valid_blocked_by,
-            metadata=metadata or {},
-        )
-        self.tasks[task_id] = task
-        self._save_to_disk()
-        return task
+            task_id = f"task_{self._next_id}"
+            self._next_id += 1
+            task = TaskItem(
+                id=task_id,
+                subject=sub,
+                description=description,
+                status="pending",
+                active_form=active_form,
+                blocked_by=valid_blocked_by,
+                metadata=metadata or {},
+            )
+            self.tasks[task_id] = task
+            self._save_to_disk_unlocked()
+            return task
 
     async def update(
         self,
@@ -154,55 +171,57 @@ class TaskStore:
         add_blocked_by: list[str] | None = None,
         remove_blocked_by: list[str] | None = None,
     ) -> tuple[TaskItem, list[str]]:
-        """局部增量更新任务字段与 DAG 依赖，并计算自动解锁列表。"""
-        if task_id not in self.tasks:
-            raise KeyError(f"Task '{task_id}' not found")
-        task = self.tasks[task_id]
+        """局部增量更新任务字段与 DAG 依赖，并计算自动解锁列表（锁内读-改-写）。"""
+        with self._lock():
+            self._load_from_disk_unlocked()
+            if task_id not in self.tasks:
+                raise KeyError(f"Task '{task_id}' not found")
+            task = self.tasks[task_id]
 
-        if status == "in_progress" and self.enforce_single_in_progress:
-            for other_id, other in self.tasks.items():
-                if other_id != task_id and other.status == "in_progress":
-                    raise ValueError(f"Task '{other_id}' is already in progress")
+            if status == "in_progress" and self.enforce_single_in_progress:
+                for other_id, other in self.tasks.items():
+                    if other_id != task_id and other.status == "in_progress":
+                        raise ValueError(f"Task '{other_id}' is already in progress")
 
-        if add_blocked_by:
-            validated_deps: list[str] = []
-            for dep in add_blocked_by:
-                if dep == task_id:
-                    raise ValueError("Task cannot depend on itself")
-                if dep not in self.tasks:
-                    raise KeyError(f"Dependency task '{dep}' not found")
-                if self._depends_on(dep, task_id):
-                    raise ValueError(f"Cycle detected: {task_id} -> {dep} -> {task_id}")
-                if dep not in task.blocked_by and dep not in validated_deps:
-                    validated_deps.append(dep)
-            task.blocked_by.extend(validated_deps)
+            if add_blocked_by:
+                validated_deps: list[str] = []
+                for dep in add_blocked_by:
+                    if dep == task_id:
+                        raise ValueError("Task cannot depend on itself")
+                    if dep not in self.tasks:
+                        raise KeyError(f"Dependency task '{dep}' not found")
+                    if self._depends_on(dep, task_id):
+                        raise ValueError(f"Cycle detected: {task_id} -> {dep} -> {task_id}")
+                    if dep not in task.blocked_by and dep not in validated_deps:
+                        validated_deps.append(dep)
+                task.blocked_by.extend(validated_deps)
 
-        if remove_blocked_by:
-            task.blocked_by = [d for d in task.blocked_by if d not in remove_blocked_by]
+            if remove_blocked_by:
+                task.blocked_by = [d for d in task.blocked_by if d not in remove_blocked_by]
 
-        if status is not None:
-            task.status = status
-        if subject is not None:
-            task.subject = subject.strip()
-        if description is not None:
-            task.description = description
-        if active_form is not None:
-            task.active_form = active_form
-        if owner is not None:
-            task.owner = owner
-        if metadata is not None:
-            task.metadata.update(metadata)
+            if status is not None:
+                task.status = status
+            if subject is not None:
+                task.subject = subject.strip()
+            if description is not None:
+                task.description = description
+            if active_form is not None:
+                task.active_form = active_form
+            if owner is not None:
+                task.owner = owner
+            if metadata is not None:
+                task.metadata.update(metadata)
 
-        unblocked: list[str] = []
-        if status in ("completed", "deleted"):
-            for other_id, other in self.tasks.items():
-                if other.status == "pending" and task_id in other.blocked_by:
-                    other.blocked_by.remove(task_id)
-                    if len(other.blocked_by) == 0:
-                        unblocked.append(other_id)
+            unblocked: list[str] = []
+            if status in ("completed", "deleted"):
+                for other_id, other in self.tasks.items():
+                    if other.status == "pending" and task_id in other.blocked_by:
+                        other.blocked_by.remove(task_id)
+                        if len(other.blocked_by) == 0:
+                            unblocked.append(other_id)
 
-        self._save_to_disk()
-        return task, unblocked
+            self._save_to_disk_unlocked()
+            return task, unblocked
 
     def get(self, task_id: str) -> TaskItem:
         """获取单个任务详情。"""
@@ -215,55 +234,58 @@ class TaskStore:
         return [t for t in self.tasks.values() if include_deleted or t.status != "deleted"]
 
     async def batch_write(self, todos: list[dict[str, Any]]) -> list[TaskItem]:
-        """批量/便签增量写入（按 id 更新或新增）。"""
+        """批量/便签增量写入（按 id 更新或新增，锁内读-改-写）。"""
         valid_statuses = ("pending", "in_progress", "completed", "deleted")
-        if self.enforce_single_in_progress:
-            # 预检单 in_progress 约束
-            projected = {tid: t.status for tid, t in self.tasks.items()}
-            next_id = self._next_id
+        with self._lock():
+            self._load_from_disk_unlocked()
+            if self.enforce_single_in_progress:
+                # 预检单 in_progress 约束
+                projected = {tid: t.status for tid, t in self.tasks.items()}
+                next_id = self._next_id
+                for item in todos:
+                    raw_status = item.get("status")
+                    if raw_status is not None and raw_status not in valid_statuses:
+                        raise ValueError(f"Invalid task status: {raw_status!r}")
+                    t_id = item.get("id")
+                    if t_id and t_id in projected:
+                        if raw_status is not None:
+                            projected[t_id] = raw_status
+                    else:
+                        projected[f"task_{next_id}"] = raw_status or "pending"
+                        next_id += 1
+                in_prog = [tid for tid, st in projected.items() if st == "in_progress"]
+                if len(in_prog) > 1:
+                    raise ValueError(f"Only one task may be in progress at a time: {in_prog}")
+
             for item in todos:
                 raw_status = item.get("status")
                 if raw_status is not None and raw_status not in valid_statuses:
                     raise ValueError(f"Invalid task status: {raw_status!r}")
                 t_id = item.get("id")
-                if t_id and t_id in projected:
+                if t_id and t_id in self.tasks:
+                    t = self.tasks[t_id]
+                    if "subject" in item:
+                        t.subject = str(item["subject"]).strip()
                     if raw_status is not None:
-                        projected[t_id] = raw_status
+                        t.status = raw_status
                 else:
-                    projected[f"task_{next_id}"] = raw_status or "pending"
-                    next_id += 1
-            in_prog = [tid for tid, st in projected.items() if st == "in_progress"]
-            if len(in_prog) > 1:
-                raise ValueError(f"Only one task may be in progress at a time: {in_prog}")
-
-        for item in todos:
-            raw_status = item.get("status")
-            if raw_status is not None and raw_status not in valid_statuses:
-                raise ValueError(f"Invalid task status: {raw_status!r}")
-            t_id = item.get("id")
-            if t_id and t_id in self.tasks:
-                t = self.tasks[t_id]
-                if "subject" in item:
-                    t.subject = str(item["subject"]).strip()
-                if raw_status is not None:
-                    t.status = raw_status
-            else:
-                new_id = f"task_{self._next_id}"
-                self._next_id += 1
-                self.tasks[new_id] = TaskItem(
-                    id=new_id,
-                    subject=str(item.get("subject", "Untitled")).strip(),
-                    description=str(item.get("description", "")),
-                    status=raw_status or "pending",
-                )
-        self._save_to_disk()
-        return self.list()
+                    new_id = f"task_{self._next_id}"
+                    self._next_id += 1
+                    self.tasks[new_id] = TaskItem(
+                        id=new_id,
+                        subject=str(item.get("subject", "Untitled")).strip(),
+                        description=str(item.get("description", "")),
+                        status=raw_status or "pending",
+                    )
+            self._save_to_disk_unlocked()
+            return self.list()
 
     def clear(self) -> None:
         """清空所有工单并落盘。"""
-        self.tasks.clear()
-        self._next_id = 1
-        self._save_to_disk()
+        with self._lock():
+            self.tasks.clear()
+            self._next_id = 1
+            self._save_to_disk_unlocked()
 
     def render_board(self) -> str:
         """渲染紧凑 Markdown 看板。"""

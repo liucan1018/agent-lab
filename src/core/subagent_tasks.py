@@ -12,6 +12,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from core.hooks import ToolCallHook, ToolResultHook
 from core.session import Session
 from core.subagents import DEFAULT_SUBAGENT, Subagent, SubagentManager
 from core.tools import Tool
@@ -158,12 +159,15 @@ class SubagentTaskManager:
         )
         child_session.save()
         child_tools = _filter_tools(self._parent, sub)
+        inherited_hooks = self._parent.hooks.iter_hooks((ToolCallHook, ToolResultHook))
         child = Agent(
             llm=self._parent.llm,
             tools=child_tools,
             session=child_session,
             system_prompt=_system_for(sub, self._parent, tools=child_tools),
             model=sub.model,
+            hooks=inherited_hooks,
+            retry_policy=self._parent.retry_policy,
             max_turns=sub.max_turns if sub.max_turns is not None else self._parent.max_turns,
             ecosystem=AgentEcosystem.empty(),  # 隔离：子代理不探测技能/子代理/记忆/看板/插件
         )

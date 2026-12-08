@@ -109,9 +109,9 @@ LLM(config: Config, *, credentials: CredentialManager | None = None)
 
 ## 2. `core` 层参考
 
-### 2.1 `core.agent.Agent`
+### 2.1 `core.agent.Agent` 与 `AgentConfig`
 
-全部构造参数均为 keyword-only：
+构造参数均为 keyword-only，支持传入结构化 `AgentConfig`（同名显式 keyword 参数优先覆盖 `config` 对应字段）：
 
 ```python
 Agent(
@@ -119,6 +119,7 @@ Agent(
     llm: LLM,
     tools: list[Tool],
     session: Session,
+    config: AgentConfig | None = None,
     system_prompt: str | None = None,
     context_budget: int | None = None,
     keep_recent_tokens: int | None = None,
@@ -132,7 +133,7 @@ Agent(
     task_store: TaskStore | Path | str | None | Literal[False] = None,
     steering_mode: Literal["one-at-a-time", "all"] = "one-at-a-time",
     followup_mode: Literal["one-at-a-time", "all"] = "one-at-a-time",
-    hooks: list[tuple[type, Callable[..., Any]]] | None = None,
+    hooks: Sequence[tuple[type, Callable[..., Any]]] | None = None,
     retry_policy: AutoRetryPolicy | None = None,
     max_turns: int = 32,
     ecosystem: AgentEcosystem | None = None,
@@ -140,12 +141,14 @@ Agent(
 ```
 
 主要方法：
-- `async prompt_stream(user_input: MessageContent) -> AsyncIterator[Event]`：主事件流入口。
+- `async prompt_stream(user_input: MessageContent) -> AsyncIterator[Event]`：主事件流入口（内置 `is_running` 并发防重入守卫）。
 - `async run(user_input: MessageContent) -> str | None`：获取最终回复文本。
 - `steer(message)` / `follow_up(message)` / `clear_queue()`：控制轮间插话与宏任务接力队列。
 - `abort()`：取消当前运行、清空队列并终止所有后台进程。
 - `subscribe(listener) -> Callable[[], None]`：注册只读事件订阅器，返回取消订阅函数。
-- `async initialize()` / `async invoke_skill(name, instructions="")` / `async compact(instructions=None)` / `reset()`。
+- `async initialize()` / `async aclose()` / `async invoke_skill(name, instructions="")` / `async compact(instructions=None)` / `reset()`。
+
+> 核心循环已拆分为 `core.loop` 子包（`cancel.py`、`model_turn.py`、`tool_turn.py`、`runner.py`），通过 `core.loop` 保持全部公开与内部测试导出兼容；模型推理轮次自动以 `max_retries=0` 禁用底层 OpenAI SDK 隐式重试，由 `core.retry.AutoRetryPolicy` 单点接管。
 
 ### 2.2 `AgentEnd.stop_reason` 终态语义
 
@@ -211,8 +214,13 @@ Agent(
 
 ---
 
-## 3. 顶层入口与 `eval` 模块
+## 3. 产品层（`agent_lab` / `web`）与 `eval` 模块
 
-- **`agent_lab:main`**（`uv run agent-lab`）：最小安装健康检查脚本。
-- **`core.main`**（`uv run python -m core.main`）：连接真实 OpenAI 兼容模型的交互演示脚本。
+- **`agent_lab.cli`（`uv run agent-lab`）**：交互式编码助手 CLI，支持单次执行与 REPL 模式、非阻塞输入与审批、优雅 `Ctrl+C` 中止、斜杠命令（`/help`, `/tools`, `/skills`, `/skill`, `/sessions`, `/resume`, `/new`, `/clear`, `/compact`, `/exit`）与 `--extension-dir`。
+- **`agent_lab.tools` 与 `agent_lab.approval`**：内置工作区隔离工具集（`ls`, `find`, `grep`, `read_file`, `write_file`, `edit_file`, `bash`），采用目录层级剪枝、原子写回、严格 UTF-8/CRLF 保护与有界输出捕获；审批门禁支持 `auto` / `safe` / `ask` 三种策略（且子代理自动继承父 Agent 的 `ToolCallHook` / `ToolResultHook`）。
+- **`agent_lab.web`（`uv run agent-lab-web`）与 `web/` 前端**：
+  - `WebAgentService` 按 `session_id` 隔离运行态并支持空闲运行时 LRU 淘汰；SSE 帧附带递增 `id: <seq>`，客户端断线不误杀后台运行任务。
+  - 核心 REST/SSE 端点：`GET /api/health`、`GET/POST /api/sessions`、`GET /api/sessions/{id}/messages`（返回 `event_seq` 水位线供无重复重连）、`GET /api/sessions/{id}/events`（支持 `Last-Event-ID` / `after_seq` 续传）、`POST /api/chat/stream`、`POST /api/chat/abort`、`GET /api/approvals`、`POST /api/approvals/{approval_id}`、`PATCH /api/config`。
+  - 支持可选鉴权（`--auth-token` / `AGENT_LAB_WEB_TOKEN`，校验 `Authorization: Bearer` 或 `X-API-Token`）与 SPA 路径穿越防护。
+- **`core.main`**（`uv run python -m core.main`）：连接真实 OpenAI 兼容模型的最小交互演示脚本。
 - **`eval`**（`uv run python -m eval run ...` / `report ...`）：τ-bench Retail 长程上下文消融评测工具，详见 [eval/README.md](../eval/README.md)。

@@ -11,11 +11,13 @@
 | 新增或调整 LLM Provider | `src/llm/providers/registry.py`, `src/llm/providers/openai.py`, `src/llm/providers/deepseek.py`, `src/llm/providers/_chat_completions.py` | `tests/test_openai_provider.py`, `tests/test_deepseek_provider.py`, `tests/test_llm_client.py` |
 | 扩展消息、内容块或终态模型 | `src/llm/models.py`, `src/llm/config.py`, `src/llm/events.py`, `src/llm/stream.py` | `tests/test_llm_models.py`, `tests/test_stream.py` |
 | 修改凭据解析或 OAuth 刷新 | `src/llm/credentials.py`, `src/llm/errors.py`, `src/llm/auth/` | `tests/test_credentials.py`, `tests/test_auth.py` |
-| 调整 Agent 主循环、终态或重试 | `src/core/agent.py`, `src/core/loop.py`, `src/core/retry.py`, `src/core/events.py`, `src/core/message_queue.py` | `src/core/checks/test_agent_runtime.py`, `tests/test_review_regressions.py` |
-| 修改上下文预算、落盘或摘要压缩 | `src/core/context.py`, `src/core/tool_history.py` | `src/core/checks/test_agent_runtime.py`, `tests/test_eval.py`, `tests/test_review_regressions.py` |
-| 新增/修改工具装饰器、校验或调度 | `src/core/tools/core.py`, `src/core/tools/prompt.py`, `src/core/registry.py`, `src/core/tools/builtin/` | `src/core/checks/test_tools.py` |
-| 修改 JSONL 会话树、乐观锁或 Assets | `src/core/session/`, `src/core/paths.py` | `src/core/checks/test_session.py`, `src/core/checks/test_persistence_paths.py` |
-| 修改 Hooks、Extensions、Plugins、Skills、Subagents、Memory 或 TaskStore | `src/core/hooks.py`, `src/core/extensions.py`, `src/core/ecosystem.py`, `src/core/plugins.py`, `src/core/skills.py`, `src/core/subagents.py`, `src/core/subagent_tasks.py`, `src/core/memory.py`, `src/core/task_store.py`, `src/core/background.py` | `src/core/checks/test_agent_runtime.py`, `tests/test_review_regressions.py` |
+| 调整 Agent 主循环、终态或重试 | `src/core/agent.py`, `src/core/loop/`, `src/core/retry.py`, `src/core/events.py`, `src/core/message_queue.py` | `tests/core/test_agent_runtime.py`, `tests/test_review_regressions.py` |
+| 修改上下文预算、落盘或摘要压缩 | `src/core/context.py`, `src/core/tool_history.py` | `tests/core/test_agent_runtime.py`, `tests/test_eval.py`, `tests/test_review_regressions.py` |
+| 新增/修改工具装饰器、校验或调度 | `src/core/tools/core.py`, `src/core/tools/prompt.py`, `src/core/registry.py`, `src/core/tools/builtin/` | `tests/core/test_tools.py` |
+| 修改 JSONL 会话树、乐观锁或 Assets | `src/core/session/`, `src/core/paths.py` | `tests/core/test_session.py`, `tests/core/test_persistence_paths.py` |
+| 修改 Hooks、Extensions、Plugins、Skills、Subagents、Memory 或 TaskStore | `src/core/hooks.py`, `src/core/extensions.py`, `src/core/ecosystem.py`, `src/core/plugins.py`, `src/core/skills.py`, `src/core/subagents.py`, `src/core/subagent_tasks.py`, `src/core/memory.py`, `src/core/task_store.py`, `src/core/background.py` | `tests/core/test_agent_runtime.py`, `tests/test_review_regressions.py` |
+| 修改编码助手 CLI、工作区工具集或审批策略 | `src/agent_lab/app.py`, `src/agent_lab/cli.py`, `src/agent_lab/approval.py`, `src/agent_lab/tools/` | `tests/test_coding_assistant.py` |
+| 修改 Web FastAPI/SSE 后端或前端工作台 | `src/agent_lab/web/`, `web/src/` | `tests/test_web_service.py`（前端：`cd web && npx tsc --noEmit`） |
 | 调整 τ-bench 评测策略或指标 | `eval/experiment.py`, `eval/policies.py`, `eval/metrics.py`, `eval/report.py`, `eval/tau.py` | `tests/test_eval.py` |
 
 ---
@@ -45,20 +47,22 @@
 
 项目将测试分为两类，均使用本地 mock、脚本化 `FakeLLM` 和临时目录，可完全离线运行：
 
-- **`tests/`**：面向 `llm` 适配层（配置、模型、OpenAI/DeepSeek Provider、流式聚合、凭据与 OAuth 认证）、`eval` 评测逻辑及代码审查回归用例（`tests/test_review_regressions.py`）。
-- **`src/core/checks/`**：随 `core` 包维护的核心运行时契约自检套件，覆盖 Agent 循环、工具并发/串行与超时隔离、会话乐观锁与图片资产、路径兼容等。`src/core/checks/fakes.py` 提供了可复用的 `FakeLLM` 与 `response()` 辅助构造函数，新增运行时测试建议直接复用。
+- **`tests/`**：面向 `llm` 适配层（配置、模型、OpenAI/DeepSeek Provider、流式聚合、凭据与 OAuth 认证）、`agent_lab` 编码助手 CLI/工具/Web 服务、`eval` 评测逻辑及代码审查回归用例（`tests/test_review_regressions.py`）。
+- **`tests/core/`**：核心运行时契约测试套件，覆盖 Agent 循环、工具并发/串行与超时隔离、会话 `O_APPEND` 与乐观锁、图片资产与路径兼容等。`tests/core/fakes.py` 提供了可复用的 `FakeLLM` 与 `response()` 辅助构造函数，新增运行时测试建议直接复用。
 
 ### 必跑验证命令
 
 在仓库根目录（Python `>= 3.11`，完成 `uv sync --locked` 后）执行：
 
 ```powershell
-# 运行全部单元测试与核心运行时自检
-uv run --locked --offline pytest -q tests src/core/checks
+# 运行全部单元测试与核心运行时套件（pyproject.toml 已配置 testpaths = ["tests"]）
+uv run --locked --offline pytest -q tests
 
 # 运行端到端本地模拟工具流追踪示例
 uv run --locked --offline python -X utf8 docs/examples/trace_tool_flow.py
 ```
+
+若修改了前端代码（`web/src/`），请在 `web/` 目录额外执行 `npx tsc --noEmit` 与 `npm run build`。`pyproject.toml` 已预置 `[tool.ruff]` 与 `[tool.pyright]` 配置，便于接入本地或 CI 静态检查。
 
 ### 常见开发注意事项
 

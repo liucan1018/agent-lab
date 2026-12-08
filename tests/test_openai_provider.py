@@ -268,6 +268,29 @@ class RefusalEventTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[-1].message.metadata["stop_reason"], "refusal")
         self.assertEqual(events[-1].message.metadata["refusal"], "Not available")
 
+    async def test_per_request_max_retries_uses_with_options_and_not_body(self):
+        stream = AsyncStream([chunk(content="ok"), chunk(finish="stop")])
+        create = AsyncMock(return_value=stream)
+        override_client = NS(chat=NS(completions=NS(create=create)))
+        with_options = Mock(return_value=override_client)
+        base_client = NS(
+            chat=NS(completions=NS(create=AsyncMock(side_effect=AssertionError("should use override client")))),
+            with_options=with_options,
+        )
+        provider = OpenAIProvider(Config(max_retries=3), async_client=base_client)
+        self.assertTrue(provider.supports_retry_override)
+        events = [
+            event
+            async for event in provider.astream_events(
+                [Message(role="user", content="hi")],
+                model="m",
+                max_retries=0,
+            )
+        ]
+        self.assertIsInstance(events[-1], StreamDoneEvent)
+        with_options.assert_called_once_with(max_retries=0)
+        self.assertNotIn("max_retries", create.call_args.kwargs)
+
 
 if __name__ == "__main__":
     unittest.main()

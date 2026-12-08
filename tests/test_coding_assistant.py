@@ -17,7 +17,7 @@ from agent_lab import (
     is_dangerous_command,
 )
 from agent_lab.cli import handle_slash_command, run_turn
-from core.checks.fakes import FakeLLM
+from tests.core.fakes import FakeLLM
 from core.ecosystem import AgentEcosystem
 from core.events import AgentEnd, MessageUpdate, ToolExecutionEnd
 from core.loop import CancellationToken
@@ -210,5 +210,100 @@ def test_end_to_end_coding_assistant_with_terminal_renderer_and_slash_commands(t
         assert await handle_slash_command("/sessions", assistant, cmd_buf) is False
         assert assistant.session.id in cmd_buf.getvalue()
         assert await handle_slash_command("/exit", assistant, cmd_buf) is True
+
+    asyncio.run(run())
+
+
+def test_tools_pruning_strict_utf8_crlf_and_bounded_bash(tmp_path: Path) -> None:
+    async def run() -> None:
+        # 1. find / grep 剪枝跳过 node_modules 与 .venv
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "main.py").write_text("TOKEN = 'visible'\n", encoding="utf-8")
+        (tmp_path / "node_modules" / "pkg").mkdir(parents=True)
+        (tmp_path / "node_modules" / "pkg" / "leak.py").write_text("TOKEN = 'ignored'\n", encoding="utf-8")
+        (tmp_path / ".venv" / "lib").mkdir(parents=True)
+        (tmp_path / ".venv" / "lib" / "leak.py").write_text("TOKEN = 'ignored'\n", encoding="utf-8")
+
+        tools = {t.name: t for t in create_coding_tools(tmp_path)}
+        find_res = await tools["find"].execute({"pattern": "*.py"})
+        assert find_res.ok
+        assert "src/main.py" in str(find_res.data)
+        assert "node_modules" not in str(find_res.data)
+        assert ".venv" not in str(find_res.data)
+
+        grep_res = await tools["grep"].execute({"pattern": "TOKEN"})
+        assert grep_res.ok
+        assert "src/main.py:1:" in str(grep_res.data)
+        assert "ignored" not in str(grep_res.data)
+
+        # 2. edit_file 拒绝非 UTF-8 文件以免静默损坏，同时保留原字节不变
+        gbk_bytes = "中文内容\nhello = 1\n".encode("gbk")
+        gbk_path = tmp_path / "legacy.txt"
+        gbk_path.write_bytes(gbk_bytes)
+        bad_edit = await tools["edit_file"].execute(
+            {"path": "legacy.txt", "old_text": "hello = 1", "new_text": "hello = 2"}
+        )
+        assert not bad_edit.ok
+        assert "non-utf-8" in str(bad_edit.error).lower()
+        assert gbk_path.read_bytes() == gbk_bytes
+
+        # 3. edit_file 兼容 CRLF 文件并保留原 CRLF 换行符
+        crlf_path = tmp_path / "win.py"
+        crlf_path.write_bytes(b"a = 1\r\nb = 2\r\nc = 3\r\n")
+        ok_edit = await tools["edit_file"].execute(
+            {"path": "win.py", "old_text": "a = 1\nb = 2", "new_text": "a = 10\nb = 20"}
+        )
+        assert ok_edit.ok
+        assert crlf_path.read_bytes() == b"a = 10\r\nb = 20\r\nc = 3\r\n"
+
+        # 4. bash 对超大 stdout 执行有界缓冲截断
+        big_cmd = f'"{sys.executable}" -c "print(\'A\' * 350000)"'
+        bash_res = await tools["bash"].execute({"command": big_cmd})
+        assert bash_res.ok
+        assert "truncated" in str(bash_res.data).lower() or "omitted" in str(bash_res.data).lower()
+
+    asyncio.run(run())
+
+
+def test_cli_skills_command_and_graceful_cancel(tmp_path: Path) -> None:
+    skill_dir = tmp_path / ".agents" / "skills" / "review"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: review\ndescription: Code review helper\n---\nCheck edge cases carefully.\n",
+        encoding="utf-8",
+    )
+
+    async def run() -> None:
+        llm = FakeLLM([Response(content="Reviewed cleanly.", model="fake", finish_reason="stop")])
+        assistant = CodingAssistant(
+            CodingAssistantConfig(workspace=tmp_path, approval="auto"),
+            llm=llm,
+        )
+        buf = io.StringIO()
+        assert await handle_slash_command("/skills", assistant, buf) is False
+        assert "review: Code review helper" in buf.getvalue()
+
+        assert await handle_slash_command("/skill review check app.py", assistant, buf) is False
+        assert "Reviewed cleanly." in buf.getvalue()
+        assert '<skill name="review"' in llm.calls[0]["messages"][-1].text_content
+
+        # 模拟任务被 CancelledError 中断时 run_turn 优雅中止而非向外崩溃
+        class CancellingAssistant(CodingAssistant):
+            async def prompt_stream(self, user_input):
+                raise asyncio.CancelledError
+                yield  # pragma: no cover
+
+        canc_assistant = CancellingAssistant(
+            CodingAssistantConfig(workspace=tmp_path, approval="auto"),
+            llm=FakeLLM([]),
+            ecosystem=AgentEcosystem.empty(),
+        )
+        cancel_buf = io.StringIO()
+        renderer = TerminalRenderer(stream=cancel_buf, color=False)
+        res = await run_turn(canc_assistant, "long task", renderer)
+        assert res is None
+        assert "[interrupted]" in cancel_buf.getvalue()
+        await assistant.aclose()
+        await canc_assistant.aclose()
 
     asyncio.run(run())

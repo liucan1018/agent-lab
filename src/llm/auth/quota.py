@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 import httpx
 
@@ -29,8 +30,20 @@ def retrieve_user_quota_summary(creds: AntigravityCredentials) -> list[QuotaBuck
                                        "User-Agent": ANTIGRAVITY_USER_AGENT}, json={}, timeout=10.0)
         response.raise_for_status()
         data = response.json()
-        return [QuotaBucket(bucket_id=b.get("bucketId", ""), display_name=b.get("displayName", ""),
-                            remaining_fraction=float(b.get("remainingFraction", 0)), reset_time=b.get("resetTime"))
-                for group in data.get("groups", []) for b in group.get("buckets", [])]
-    except (httpx.HTTPError, ValueError, TypeError, AttributeError) as exc:
-        raise RuntimeError("Antigravity quota request failed") from exc
+        buckets: list[QuotaBucket] = []
+        for group in data.get("groups", []):
+            for b in group.get("buckets", []):
+                fraction = float(b.get("remainingFraction", 0))
+                if not math.isfinite(fraction):
+                    raise ValueError("Invalid quota fraction")
+                buckets.append(
+                    QuotaBucket(
+                        bucket_id=b.get("bucketId", ""),
+                        display_name=b.get("displayName", ""),
+                        remaining_fraction=fraction,
+                        reset_time=b.get("resetTime"),
+                    )
+                )
+        return buckets
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+        raise RuntimeError("Antigravity quota request failed") from None

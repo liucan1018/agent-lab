@@ -149,6 +149,7 @@ class OpenAIProvider(Provider):
     _credential_provider = "openai"
     _require_api_key = False
     _inherit_openai_headers = True
+    supports_retry_override = True
 
     def __init__(self, config: Config, *, client: OpenAI | None = None,
                  async_client: AsyncOpenAI | None = None,
@@ -253,19 +254,46 @@ class OpenAIProvider(Provider):
             return await asyncio.to_thread(self._params, messages, model, tools, kwargs, stream=stream)
         return self._params(messages, model, tools, kwargs, stream=stream)
 
+    @staticmethod
+    def _pop_max_retries(kwargs: dict[str, Any]) -> tuple[int | None, dict[str, Any]]:
+        if "max_retries" not in kwargs:
+            return None, kwargs
+        remaining = dict(kwargs)
+        value = remaining.pop("max_retries")
+        if value is None:
+            return None, remaining
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError("max_retries must be a non-negative integer")
+        return value, remaining
+
+    @staticmethod
+    def _client_with_retries(client: Any, max_retries: int | None) -> Any:
+        if max_retries is None:
+            return client
+        with_options = getattr(client, "with_options", None)
+        if callable(with_options):
+            return with_options(max_retries=max_retries)
+        return client
+
     def chat(self, messages: list[Message], *, model: str, tools: list[dict] | None = None, **kwargs: Any) -> Response:
-        params = self._params(messages, model, tools, kwargs, stream=False)
-        result = self._sync().chat.completions.create(**params)
+        max_retries, req_kwargs = self._pop_max_retries(kwargs)
+        params = self._params(messages, model, tools, req_kwargs, stream=False)
+        client = self._client_with_retries(self._sync(), max_retries)
+        result = client.chat.completions.create(**params)
         return _response(result)
 
     async def achat(self, messages: list[Message], *, model: str, tools: list[dict] | None = None, **kwargs: Any) -> Response:
-        params = await self._aparams(messages, model, tools, kwargs, stream=False)
-        result = await self._async().chat.completions.create(**params)
+        max_retries, req_kwargs = self._pop_max_retries(kwargs)
+        params = await self._aparams(messages, model, tools, req_kwargs, stream=False)
+        client = self._client_with_retries(self._async(), max_retries)
+        result = await client.chat.completions.create(**params)
         return _response(result)
 
     def stream(self, messages: list[Message], *, model: str, tools: list[dict] | None = None, **kwargs: Any) -> Iterator[StreamChunk]:
-        params = self._params(messages, model, tools, kwargs, stream=True)
-        stream = self._sync().chat.completions.create(**params)
+        max_retries, req_kwargs = self._pop_max_retries(kwargs)
+        params = self._params(messages, model, tools, req_kwargs, stream=True)
+        client = self._client_with_retries(self._sync(), max_retries)
+        stream = client.chat.completions.create(**params)
         state = _StreamState(model)
         try:
             for chunk in stream:
@@ -278,8 +306,10 @@ class OpenAIProvider(Provider):
         yield state.final()
 
     async def achat_stream(self, messages: list[Message], *, model: str, tools: list[dict] | None = None, **kwargs: Any) -> AsyncIterator[StreamChunk]:
-        params = await self._aparams(messages, model, tools, kwargs, stream=True)
-        stream = await self._async().chat.completions.create(**params)
+        max_retries, req_kwargs = self._pop_max_retries(kwargs)
+        params = await self._aparams(messages, model, tools, req_kwargs, stream=True)
+        client = self._client_with_retries(self._async(), max_retries)
+        stream = await client.chat.completions.create(**params)
         state = _StreamState(model)
         try:
             async for chunk in stream:

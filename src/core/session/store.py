@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import shutil
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
@@ -24,6 +26,7 @@ class SessionMeta(BaseModel):
     path: Path
     created_at: str
     entries: int
+    name: str | None = None
 
 
 class SessionStore:
@@ -82,12 +85,21 @@ class SessionStore:
                 created_at = header.get("createdAt") or header.get("created_at")
                 if not isinstance(sid, str) or not sid or created_at is None:
                     continue
+                header_meta = header.get("metadata") if isinstance(header.get("metadata"), dict) else {}
+                raw_name = (
+                    header.get("name")
+                    or header.get("title")
+                    or header_meta.get("name")
+                    or header_meta.get("title")
+                )
+                session_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
                 metas.append(
                     SessionMeta(
                         id=sid,
                         path=f,
                         created_at=str(created_at),
                         entries=entries,
+                        name=session_name,
                     )
                 )
             except (ValueError, OSError):
@@ -127,10 +139,56 @@ class SessionStore:
         return Session.load(self._resolve(id_or_prefix), workspace=self.workspace)
 
     def delete(self, id_or_prefix: str) -> None:
-        """删除会话文件。未找到 → ValueError。"""
+        """删除会话文件及其关联产物（.lock、tool-results 与衍生子代理会话）。未找到 → ValueError。"""
         path = self._resolve(id_or_prefix)
-        with _session_file_lock(path):
+        session_id: str | None = None
+        lock = _session_file_lock(path)
+        with lock:
+            with contextlib.suppress(OSError, ValueError):
+                with open(path, encoding="utf-8") as fh:
+                    header = json.loads(fh.readline())
+                if isinstance(header, dict) and isinstance(header.get("id"), str):
+                    session_id = header["id"]
             path.unlink()
+
+        # 释放锁后尽力清理关联的锁文件、工具结果落盘目录与子代理会话
+        with contextlib.suppress(OSError):
+            Path(lock.lock_file).unlink(missing_ok=True)
+
+        tool_results_dir = path.parent / "tool-results" / path.name
+        if tool_results_dir.is_dir() and not tool_results_dir.is_symlink():
+            with contextlib.suppress(OSError):
+                shutil.rmtree(tool_results_dir)
+
+        if session_id:
+            self._cleanup_subagent_sessions(path.parent / "subagents", session_id)
+
+    @staticmethod
+    def _cleanup_subagent_sessions(subagents_dir: Path, parent_session_id: str) -> None:
+        if not subagents_dir.is_dir() or subagents_dir.is_symlink():
+            return
+        for child_path in list(subagents_dir.glob("*.jsonl")):
+            if child_path.is_symlink() or not child_path.is_file():
+                continue
+            matches_parent = False
+            with contextlib.suppress(OSError, ValueError):
+                with open(child_path, encoding="utf-8") as fh:
+                    header = json.loads(fh.readline())
+                meta = header.get("metadata") if isinstance(header, dict) else None
+                if isinstance(meta, dict) and meta.get("parent_session_id") == parent_session_id:
+                    matches_parent = True
+            if not matches_parent:
+                continue
+            child_lock = _session_file_lock(child_path)
+            with contextlib.suppress(OSError):
+                with child_lock:
+                    child_path.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                Path(child_lock.lock_file).unlink(missing_ok=True)
+            child_results = subagents_dir / "tool-results" / child_path.name
+            if child_results.is_dir() and not child_results.is_symlink():
+                with contextlib.suppress(OSError):
+                    shutil.rmtree(child_results)
 
     def fork(self, id_or_prefix: str, entry_id: str) -> Session:
         """从某会话 entry 分叉：复制根→entry 路径为新会话（新 id/路径，独立演化）。"""

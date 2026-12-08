@@ -11,7 +11,7 @@ from .models import (
     Response,
     StreamChunk,
 )
-from .provider import Provider
+from .provider import Provider, _aclose_async_iterator
 from .providers.registry import PROVIDER_REGISTRY
 
 
@@ -63,6 +63,11 @@ class LLM:
 
     async def __aexit__(self, *_exc: object) -> None:
         await self.aclose()
+
+    @property
+    def supports_retry_override(self) -> bool:
+        """底层 Provider 是否支持按次覆盖传输层 max_retries（供上层重试策略单点接管）。"""
+        return bool(getattr(self._provider, "supports_retry_override", False))
 
     @property
     def model(self) -> str:
@@ -126,7 +131,7 @@ class LLM:
             async for chunk in inner:
                 yield chunk
         finally:
-            await inner.aclose()
+            await _aclose_async_iterator(inner)
 
     async def astream_events(
         self,
@@ -145,4 +150,4 @@ class LLM:
             async for ev in inner:
                 yield ev
         finally:
-            await inner.aclose()
+            await _aclose_async_iterator(inner)

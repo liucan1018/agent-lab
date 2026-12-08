@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
+import time
 from pathlib import Path
 from typing import Literal
 
@@ -48,78 +49,100 @@ class MemoryStore:
         self.mem_dir.mkdir(parents=True, exist_ok=True)
         return FileLock(str(self.mem_dir / ".memory.lock"), timeout=10)
 
+    def _read_target_unlocked(self, target: str) -> list[str]:
+        path = self.mem_dir / self.files[target]
+        entries: list[str] = []
+        if path.exists():
+            try:
+                content = path.read_text(encoding="utf-8-sig").strip()
+                if content:
+                    raw_parts = [p.strip() for p in content.split(ENTRY_DELIMITER)]
+                    entries = list(dict.fromkeys(p for p in raw_parts if p))
+            except UnicodeDecodeError:
+                logger.warning("Failed to decode %s as UTF-8; treating as empty", path, exc_info=True)
+                entries = []
+        return entries
+
     def load_from_disk(self) -> None:
         """从磁盘读取 MEMORY.md 和 USER.md，解析并冻结 System Prompt 快照。"""
         with self._lock():
-            for target, filename in self.files.items():
-                path = self.mem_dir / filename
-                entries: list[str] = []
-                if path.exists():
-                    try:
-                        content = path.read_text(encoding="utf-8-sig").strip()
-                        if content:
-                            raw_parts = [p.strip() for p in content.split(ENTRY_DELIMITER)]
-                            # 去重且保持插入顺序
-                            entries = list(dict.fromkeys(p for p in raw_parts if p))
-                    except UnicodeDecodeError:
-                        logger.warning("Failed to decode %s as UTF-8; treating as empty", path, exc_info=True)
-                        entries = []
+            for target in self.files:
+                entries = self._read_target_unlocked(target)
                 self._entries[target] = entries
                 self._snapshot[target] = ENTRY_DELIMITER.join(entries) if entries else ""
+
+    def _sync_target_unlocked(self, target: str) -> None:
+        """在持锁状态下同步磁盘最新条目，防止跨进程读-改-写覆盖（不改动冻结的 _snapshot）。"""
+        path = self.mem_dir / self.files[target]
+        if path.exists():
+            self._entries[target] = self._read_target_unlocked(target)
+
+    def _atomic_save_unlocked(self, target: str) -> None:
+        """在已持锁状态下将指定 target 的 entries 原子写入对应文件（含 Windows 瞬态锁重试）。"""
+        path = self.mem_dir / self.files[target]
+        text = ENTRY_DELIMITER.join(self._entries[target])
+        tmp_fd, tmp_path = tempfile.mkstemp(
+            prefix=f".{self.files[target]}.", dir=str(self.mem_dir)
+        )
+        try:
+            try:
+                handle = os.fdopen(tmp_fd, "w", encoding="utf-8")
+            except Exception:
+                os.close(tmp_fd)
+                raise
+            with handle as f:
+                f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
+            for delay in (0.02, 0.04, 0.08, None):
+                try:
+                    os.replace(tmp_path, str(path))
+                    break
+                except PermissionError as exc:
+                    if delay is None or getattr(exc, "winerror", None) not in (5, 32):
+                        raise
+                    time.sleep(delay)
+        except Exception:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            raise
 
     def _atomic_save(self, target: str) -> None:
         """将指定 target 的 entries 原子写入对应文件。"""
         with self._lock():
-            path = self.mem_dir / self.files[target]
-            text = ENTRY_DELIMITER.join(self._entries[target])
-            tmp_fd, tmp_path = tempfile.mkstemp(
-                prefix=f".{self.files[target]}.", dir=str(self.mem_dir)
-            )
-            try:
-                try:
-                    handle = os.fdopen(tmp_fd, "w", encoding="utf-8")
-                except Exception:
-                    os.close(tmp_fd)
-                    raise
-                with handle as f:
-                    f.write(text)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(tmp_path, str(path))
-            except Exception:
-                if os.path.exists(tmp_path):
-                    os.remove(tmp_path)
-                raise
+            self._atomic_save_unlocked(target)
 
     def add(self, target: str, content: str) -> str:
-        """追加一条记忆条目并落盘。"""
+        """追加一条记忆条目并落盘（锁内读-改-写，防止跨进程覆盖）。"""
         if target not in self.files:
             return f"Invalid target '{target}'. Must be 'memory' or 'user'."
         text = content.strip()
         if not text:
             return "Content cannot be empty."
 
-        entries = self._entries[target]
-        if text in entries:
-            return f"Entry already exists in {target}."
+        with self._lock():
+            self._sync_target_unlocked(target)
+            entries = self._entries[target]
+            if text in entries:
+                return f"Entry already exists in {target}."
 
-        candidate = entries + [text]
-        full_text = ENTRY_DELIMITER.join(candidate)
-        limit = self.limits[target]
-        if len(full_text) > limit:
-            current_dump = "\n---\n".join(entries) if entries else "(empty)"
-            return (
-                f"Cannot add: total length ({len(full_text)}) exceeds limit ({limit}) for {target}.\n"
-                f"Please consolidate or remove older entries first.\n"
-                f"Current entries:\n{current_dump}"
-            )
+            candidate = entries + [text]
+            full_text = ENTRY_DELIMITER.join(candidate)
+            limit = self.limits[target]
+            if len(full_text) > limit:
+                current_dump = "\n---\n".join(entries) if entries else "(empty)"
+                return (
+                    f"Cannot add: total length ({len(full_text)}) exceeds limit ({limit}) for {target}.\n"
+                    f"Please consolidate or remove older entries first.\n"
+                    f"Current entries:\n{current_dump}"
+                )
 
-        self._entries[target] = candidate
-        self._atomic_save(target)
-        return f"Added to {target} ({len(full_text)}/{limit} chars used)."
+            self._entries[target] = candidate
+            self._atomic_save_unlocked(target)
+            return f"Added to {target} ({len(full_text)}/{limit} chars used)."
 
     def replace(self, target: str, old_text: str, new_content: str) -> str:
-        """根据 old_text 唯原子串匹配定位替换条目。"""
+        """根据 old_text 唯原子串匹配定位替换条目（锁内读-改-写，防止跨进程覆盖）。"""
         if target not in self.files:
             return f"Invalid target '{target}'. Must be 'memory' or 'user'."
         old_needle = old_text.strip()
@@ -129,61 +152,65 @@ class MemoryStore:
         if not new_text:
             return "new_content cannot be empty."
 
-        entries = self._entries[target]
-        matches = [i for i, entry in enumerate(entries) if old_needle in entry]
+        with self._lock():
+            self._sync_target_unlocked(target)
+            entries = self._entries[target]
+            matches = [i for i, entry in enumerate(entries) if old_needle in entry]
 
-        if not matches:
-            return f"Text '{old_needle}' not found in {target}."
-        if len(matches) > 1:
-            matching_texts = "\n---\n".join(entries[i] for i in matches)
-            return (
-                f"Ambiguous match: found {len(matches)} entries matching '{old_needle}' in {target}.\n"
-                f"Please provide a more specific old_text.\nMatching entries:\n{matching_texts}"
-            )
+            if not matches:
+                return f"Text '{old_needle}' not found in {target}."
+            if len(matches) > 1:
+                matching_texts = "\n---\n".join(entries[i] for i in matches)
+                return (
+                    f"Ambiguous match: found {len(matches)} entries matching '{old_needle}' in {target}.\n"
+                    f"Please provide a more specific old_text.\nMatching entries:\n{matching_texts}"
+                )
 
-        idx = matches[0]
-        candidate = list(entries)
-        candidate[idx] = new_text
+            idx = matches[0]
+            candidate = list(entries)
+            candidate[idx] = new_text
 
-        full_text = ENTRY_DELIMITER.join(candidate)
-        limit = self.limits[target]
-        if len(full_text) > limit:
-            return (
-                f"Cannot replace: total length ({len(full_text)}) exceeds limit ({limit}) for {target}.\n"
-                f"Please consolidate or shorten entries."
-            )
+            full_text = ENTRY_DELIMITER.join(candidate)
+            limit = self.limits[target]
+            if len(full_text) > limit:
+                return (
+                    f"Cannot replace: total length ({len(full_text)}) exceeds limit ({limit}) for {target}.\n"
+                    f"Please consolidate or shorten entries."
+                )
 
-        self._entries[target] = candidate
-        self._atomic_save(target)
-        return f"Replaced in {target} ({len(full_text)}/{limit} chars used)."
+            self._entries[target] = candidate
+            self._atomic_save_unlocked(target)
+            return f"Replaced in {target} ({len(full_text)}/{limit} chars used)."
 
     def remove(self, target: str, old_text: str) -> str:
-        """根据 old_text 唯原子串匹配定位删除条目。"""
+        """根据 old_text 唯原子串匹配定位删除条目（锁内读-改-写，防止跨进程覆盖）。"""
         if target not in self.files:
             return f"Invalid target '{target}'. Must be 'memory' or 'user'."
         old_needle = old_text.strip()
         if not old_needle:
             return "old_text cannot be empty."
 
-        entries = self._entries[target]
-        matches = [i for i, entry in enumerate(entries) if old_needle in entry]
+        with self._lock():
+            self._sync_target_unlocked(target)
+            entries = self._entries[target]
+            matches = [i for i, entry in enumerate(entries) if old_needle in entry]
 
-        if not matches:
-            return f"Text '{old_needle}' not found in {target}."
-        if len(matches) > 1:
-            matching_texts = "\n---\n".join(entries[i] for i in matches)
-            return (
-                f"Ambiguous match: found {len(matches)} entries matching '{old_needle}' in {target}.\n"
-                f"Please provide a more specific old_text.\nMatching entries:\n{matching_texts}"
-            )
+            if not matches:
+                return f"Text '{old_needle}' not found in {target}."
+            if len(matches) > 1:
+                matching_texts = "\n---\n".join(entries[i] for i in matches)
+                return (
+                    f"Ambiguous match: found {len(matches)} entries matching '{old_needle}' in {target}.\n"
+                    f"Please provide a more specific old_text.\nMatching entries:\n{matching_texts}"
+                )
 
-        idx = matches[0]
-        candidate = [e for i, e in enumerate(entries) if i != idx]
-        self._entries[target] = candidate
-        self._atomic_save(target)
-        limit = self.limits[target]
-        curr_len = len(ENTRY_DELIMITER.join(candidate)) if candidate else 0
-        return f"Removed from {target} ({curr_len}/{limit} chars used)."
+            idx = matches[0]
+            candidate = [e for i, e in enumerate(entries) if i != idx]
+            self._entries[target] = candidate
+            self._atomic_save_unlocked(target)
+            limit = self.limits[target]
+            curr_len = len(ENTRY_DELIMITER.join(candidate)) if candidate else 0
+            return f"Removed from {target} ({curr_len}/{limit} chars used)."
 
     def format_for_system_prompt(self, target: str) -> str | None:
         """获取冻结的快照字符串（返回 None 代表无内容）。"""

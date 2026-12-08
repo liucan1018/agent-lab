@@ -130,7 +130,8 @@ class ToolRegistry:
             return ToolResult(
                 ok=False, error=f"Unknown tool '{target_name}'. Available: {available}"
             )
-        # 已注销或被同名工具替换的写工具，也要等其上一次调用退出。
+        # 全局写屏障：若有同步写工具（含已注销或被替换实例）的后台线程仍在运行，
+        # 在其退出前阻止注册表发起任何后续工具调用，防止读到半写状态或并发破坏共享资源。
         for previous in tuple(self._unfinished_writes):
             if previous.has_unfinished_worker:
                 return ToolResult(ok=False, error=f"Tool '{previous.name}' is still running")

@@ -26,8 +26,8 @@ def refresh_google_token(credential: OAuthCredential) -> OAuthCredential:
             "client_id": client_id, "client_secret": secret,
             "refresh_token": refresh, "grant_type": "refresh_token",
         }, timeout=15.0)
-    except httpx.RequestError as exc:
-        raise RuntimeError("Google OAuth refresh request failed") from exc
+    except httpx.RequestError:
+        raise RuntimeError("Google OAuth refresh request failed") from None
     if response.status_code != 200:
         raise RuntimeError(f"Google OAuth refresh failed (HTTP {response.status_code})")
     try:
@@ -42,8 +42,8 @@ def refresh_google_token(credential: OAuthCredential) -> OAuthCredential:
         new_refresh = data.get("refresh_token") or refresh
         if not isinstance(new_refresh, str) or not new_refresh.strip():
             raise ValueError
-    except (KeyError, TypeError, ValueError) as exc:
-        raise RuntimeError("Google OAuth refresh returned an invalid response") from exc
+    except (KeyError, TypeError, ValueError):
+        raise RuntimeError("Google OAuth refresh returned an invalid response") from None
     return credential.model_copy(update={
         "access": SecretStr(access), "refresh": SecretStr(new_refresh),
         "expires": int(time.time() * 1000) + seconds * 1000,

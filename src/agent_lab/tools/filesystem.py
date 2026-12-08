@@ -3,20 +3,24 @@
 from __future__ import annotations
 
 import difflib
-from pathlib import Path
+import fnmatch
+from pathlib import Path, PurePosixPath
 
 from core.tools import Tool, tool
 
 from ._workspace import (
     DEFAULT_IGNORED_DIRS,
-    is_ignored_path,
+    atomic_write_text,
     is_probably_binary,
+    iter_workspace_files,
     read_text_safely,
+    read_text_strict,
     resolve_workspace_path,
     to_relative_posix,
 )
 
 MAX_READ_LINES = 400
+MAX_READ_FILE_BYTES = 10 * 1024 * 1024  # 单文件读取上限 10MB，防止大日志 OOM
 MAX_LIST_ENTRIES = 200
 MAX_FIND_RESULTS = 200
 MAX_DIFF_LINES = 120
@@ -39,6 +43,16 @@ def _unified_diff(before: str, after: str, rel_path: str) -> str:
         omitted = len(diff_lines) - MAX_DIFF_LINES
         diff_lines = diff_lines[:MAX_DIFF_LINES] + [f"... ({omitted} more diff lines omitted)"]
     return "\n".join(diff_lines)
+
+
+def _matches_find_pattern(rel_posix: str, filename: str, pattern: str) -> bool:
+    """兼容简单通配（*.py）与含路径/双星号 glob（src/*.py, **/*.md）。"""
+    normalized = pattern.replace("\\", "/")
+    if "/" not in normalized and "**" not in normalized:
+        return fnmatch.fnmatch(filename, normalized)
+    if PurePosixPath(rel_posix).match(normalized):
+        return True
+    return fnmatch.fnmatch(rel_posix, normalized)
 
 
 def make_ls_tool(workspace: Path) -> Tool:
@@ -79,7 +93,7 @@ def make_ls_tool(workspace: Path) -> Tool:
 
 
 def make_find_tool(workspace: Path) -> Tool:
-    """按 glob 模式查找工作区文件。"""
+    """按 glob 模式查找工作区文件（目录层级剪枝，跳过 node_modules/.venv/.git 等大目录）。"""
 
     @tool(
         name="find",
@@ -95,13 +109,11 @@ def make_find_tool(workspace: Path) -> Tool:
             raise NotADirectoryError(f"Not a directory: {path}")
 
         limit = max(1, min(max_results, MAX_FIND_RESULTS))
-        glob_pattern = pattern if ("/" in pattern or "**" in pattern) else f"**/{pattern}"
         matches: list[str] = []
         truncated = False
-        for item in sorted(target.glob(glob_pattern)):
-            if not item.is_file():
-                continue
-            if is_ignored_path(workspace, item):
+        for item in iter_workspace_files(workspace, target):
+            rel_from_target = item.relative_to(target).as_posix()
+            if not _matches_find_pattern(rel_from_target, item.name, pattern):
                 continue
             matches.append(to_relative_posix(workspace, item))
             if len(matches) >= limit:
@@ -119,7 +131,7 @@ def make_find_tool(workspace: Path) -> Tool:
 
 
 def make_read_file_tool(workspace: Path) -> Tool:
-    """按行号范围读取工作区文本文件。"""
+    """按行号范围流式读取工作区文本文件（带文件大小保护）。"""
 
     @tool(
         name="read_file",
@@ -137,29 +149,40 @@ def make_read_file_tool(workspace: Path) -> Tool:
         if is_probably_binary(target):
             raise ValueError(f"Refusing to read binary file: {path}")
 
-        lines = read_text_safely(target).splitlines()
-        total = len(lines)
+        file_size = target.stat().st_size
+        if file_size > MAX_READ_FILE_BYTES:
+            raise ValueError(
+                f"File '{path}' is too large to read ({file_size} bytes > {MAX_READ_FILE_BYTES} bytes limit)."
+            )
+
         rel = to_relative_posix(workspace, target)
+        start = max(1, start_line)
+        requested_end = None if end_line is None else max(start, end_line)
+        window_limit = start + MAX_READ_LINES - 1
+        effective_stop = window_limit if requested_end is None else min(requested_end, window_limit)
+
+        selected: list[tuple[int, str]] = []
+        total = 0
+        with target.open("r", encoding="utf-8-sig", errors="replace") as fh:
+            for line_no, raw_line in enumerate(fh, start=1):
+                total = line_no
+                if start <= line_no <= effective_stop:
+                    selected.append((line_no, raw_line.rstrip("\r\n")))
+
         if total == 0:
             return f"File: {rel} (empty, 0 lines)"
-
-        start = max(1, start_line)
         if start > total:
             return f"File: {rel} has only {total} lines (requested start_line={start})."
-        stop = total if end_line is None else min(total, max(start, end_line))
-        truncated = False
-        if stop - start + 1 > MAX_READ_LINES:
-            stop = start + MAX_READ_LINES - 1
-            truncated = True
 
-        width = len(str(stop))
-        rendered = [
-            f"{line_no:>{width}} | {lines[line_no - 1]}"
-            for line_no in range(start, stop + 1)
-        ]
-        header = f"File: {rel} (lines {start}-{stop} of {total})"
+        actual_stop = selected[-1][0] if selected else min(total, effective_stop)
+        final_requested = total if requested_end is None else min(total, requested_end)
+        truncated = actual_stop < final_requested
+
+        width = len(str(actual_stop))
+        rendered = [f"{line_no:>{width}} | {text}" for line_no, text in selected]
+        header = f"File: {rel} (lines {start}-{actual_stop} of {total})"
         footer = (
-            f"\n... (truncated at {MAX_READ_LINES} lines; pass start_line={stop + 1} to continue)"
+            f"\n... (truncated at {MAX_READ_LINES} lines; pass start_line={actual_stop + 1} to continue)"
             if truncated
             else ""
         )
@@ -169,7 +192,7 @@ def make_read_file_tool(workspace: Path) -> Tool:
 
 
 def make_write_file_tool(workspace: Path) -> Tool:
-    """创建或覆盖工作区内的文本文件。"""
+    """原子创建或覆盖工作区内的文本文件。"""
 
     @tool(
         name="write_file",
@@ -187,8 +210,7 @@ def make_write_file_tool(workspace: Path) -> Tool:
         existed = target.exists()
         before = read_text_safely(target) if existed and not is_probably_binary(target) else ""
 
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+        atomic_write_text(target, content, encoding="utf-8")
         line_count = len(content.splitlines())
         byte_count = len(content.encode("utf-8"))
 
@@ -201,7 +223,7 @@ def make_write_file_tool(workspace: Path) -> Tool:
 
 
 def make_edit_file_tool(workspace: Path) -> Tool:
-    """对工作区文件执行精确文本替换并返回 unified diff。"""
+    """对工作区文件执行严格 UTF-8 校验、保留换行符的原子精确文本替换并返回 unified diff。"""
 
     @tool(
         name="edit_file",
@@ -229,8 +251,20 @@ def make_edit_file_tool(workspace: Path) -> Tool:
             raise ValueError(f"Refusing to edit binary file: {path}")
 
         rel = to_relative_posix(workspace, target)
-        before = read_text_safely(target)
-        occurrences = before.count(old_text)
+        before, encoding = read_text_strict(target)
+
+        effective_old = old_text
+        effective_new = new_text
+        occurrences = before.count(effective_old)
+        # 兼容 Windows CRLF 文件：若调用方传入 LF 片段，则自动按原文件 CRLF 匹配与替换以保留行尾风格
+        if occurrences == 0 and "\r\n" in before and "\r\n" not in old_text and "\n" in old_text:
+            crlf_old = old_text.replace("\n", "\r\n")
+            crlf_occurrences = before.count(crlf_old)
+            if crlf_occurrences > 0:
+                effective_old = crlf_old
+                effective_new = new_text.replace("\r\n", "\n").replace("\n", "\r\n")
+                occurrences = crlf_occurrences
+
         if occurrences == 0:
             raise ValueError(
                 f"old_text was not found in {rel}. Read the file again to verify exact whitespace and lines."
@@ -241,8 +275,12 @@ def make_edit_file_tool(workspace: Path) -> Tool:
                 "Provide more surrounding context or pass replace_all=True."
             )
 
-        after = before.replace(old_text, new_text) if replace_all else before.replace(old_text, new_text, 1)
-        target.write_text(after, encoding="utf-8")
+        after = (
+            before.replace(effective_old, effective_new)
+            if replace_all
+            else before.replace(effective_old, effective_new, 1)
+        )
+        atomic_write_text(target, after, encoding=encoding)
         diff = _unified_diff(before, after, rel)
         replaced_count = occurrences if replace_all else 1
         return f"Edited {rel} ({replaced_count} replacement(s)).\n{diff}"

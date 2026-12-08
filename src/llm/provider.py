@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import inspect
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Iterator
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .config import Config
 from .events import StreamEvent
@@ -13,6 +14,18 @@ from .models import (
     Response,
     StreamChunk,
 )
+
+if TYPE_CHECKING:
+    from .credentials import CredentialManager
+
+
+async def _aclose_async_iterator(iterator: AsyncIterator[Any]) -> None:
+    """安全关闭底层异步生成器（兼容未实现 aclose 的普通 AsyncIterator）。"""
+    close = getattr(iterator, "aclose", None)
+    if callable(close):
+        result = close()
+        if inspect.isawaitable(result):
+            await result
 
 
 class Provider(ABC):
@@ -37,8 +50,13 @@ class Provider(ABC):
         await self.aclose()
 
     @abstractmethod
-    def __init__(self, config: Config):
-        """统一构造契约：所有 provider 都收 Config。"""
+    def __init__(
+        self,
+        config: Config,
+        *,
+        credentials: CredentialManager | None = None,
+    ):
+        """统一构造契约：所有 provider 都收 Config，可选注入 CredentialManager。"""
 
     @abstractmethod
     def chat(
@@ -111,4 +129,4 @@ class Provider(ABC):
             async for ev in events:
                 yield ev
         finally:
-            await events.aclose()
+            await _aclose_async_iterator(events)

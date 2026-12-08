@@ -12,8 +12,10 @@ export const ThinkingBlock: React.FC<ThinkingBlockProps> = ({ reasoning }) => {
   return (
     <div className="thinking-box">
       <button type="button" className="thinking-toggle" onClick={() => setOpen((v) => !v)}>
-        <span>思考过程（{reasoning.length} 字符）</span>
-        <span>{open ? "收起" : "展开"}</span>
+        <span className={`tool-chevron ${open ? "open" : ""}`} aria-hidden="true">
+          ▸
+        </span>
+        <span>思考过程 · {reasoning.length} 字</span>
       </button>
       {open && <div className="thinking-content">{reasoning}</div>}
     </div>

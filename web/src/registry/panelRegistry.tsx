@@ -1,4 +1,5 @@
-import React from "react";
+import React, { useState } from "react";
+import { getAuthToken, setAuthToken } from "../api/client";
 import type { AgentStore } from "../store/useAgentStore";
 import type { ApprovalPolicy } from "../types/protocol";
 
@@ -25,54 +26,135 @@ export function getRegisteredPanels(): SidebarPanelDefinition[] {
 }
 
 const SessionsPanel: React.FC<SidebarPanelProps> = ({ store }) => {
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [draftName, setDraftName] = useState<string>("");
+
+  const beginEdit = (id: string, currentName?: string | null) => {
+    setEditingId(id);
+    setDraftName(currentName ?? "");
+  };
+
+  const commitEdit = (id: string, originalName?: string | null) => {
+    const trimmed = draftName.trim();
+    const prev = (originalName ?? "").trim();
+    setEditingId(null);
+    if (trimmed !== prev) {
+      void store.renameSession(id, trimmed);
+    }
+  };
+
   return (
     <div className="list-stack">
-      <button
-        type="button"
-        className="btn btn-primary"
-        disabled={store.isStreaming}
-        onClick={() => void store.createSession()}
-        style={{ width: "100%", marginBottom: 6 }}
-      >
-        + 新建会话
-      </button>
+      <div className="sidebar-section-label">最近会话</div>
 
       {store.sessions.length === 0 ? (
-        <div style={{ color: "var(--text-muted)", fontSize: 12, padding: "8px 4px" }}>
+        <div style={{ color: "var(--text-muted)", fontSize: 12, padding: "8px 10px" }}>
           暂无历史会话
         </div>
       ) : (
-        store.sessions.map((s) => (
-          <div
-            key={s.id}
-            className={`list-item ${s.is_active ? "active" : ""}`}
-            onClick={() => {
-              if (!store.isStreaming && !s.is_active) {
-                void store.resumeSession(s.id);
-              }
-            }}
-          >
-            <div className="list-item-main">
-              <div className="list-item-title" title={s.id}>
-                {s.id}
-              </div>
-              <div className="list-item-sub">{s.entries} 条记录</div>
-            </div>
-            <button
-              type="button"
-              className="btn btn-ghost"
-              title="删除会话"
-              disabled={store.isStreaming}
-              onClick={(e) => {
-                e.stopPropagation();
-                void store.deleteSession(s.id);
+        store.sessions.map((s) => {
+          const isEditing = editingId === s.id;
+          const displayTitle = s.name || s.id;
+          return (
+            <div
+              key={s.id}
+              className={`list-item ${s.is_active ? "active" : ""}`}
+              onClick={() => {
+                if (!isEditing && !s.is_active) {
+                  void store.resumeSession(s.id);
+                }
               }}
-              style={{ padding: "2px 6px", fontSize: 11 }}
             >
-              删除
-            </button>
-          </div>
-        ))
+              <div className="list-item-main">
+                {isEditing ? (
+                  <input
+                    type="text"
+                    value={draftName}
+                    placeholder={s.id}
+                    maxLength={120}
+                    autoFocus
+                    onFocus={(e) => e.currentTarget.select()}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) => setDraftName(e.target.value)}
+                    onBlur={() => commitEdit(s.id, s.name)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        commitEdit(s.id, s.name);
+                      } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        setEditingId(null);
+                      }
+                    }}
+                    style={{
+                      width: "100%",
+                      padding: "2px 6px",
+                      fontSize: 12.5,
+                      borderRadius: 6,
+                      border: "1px solid var(--border-strong)",
+                      background: "var(--bg-surface)",
+                      color: "var(--text-primary)",
+                      outline: "none",
+                    }}
+                  />
+                ) : (
+                  <div
+                    className="list-item-title"
+                    title={s.name ? `${s.name} (${s.id})` : s.id}
+                    onDoubleClick={(e) => {
+                      if (!s.is_running) {
+                        e.stopPropagation();
+                        beginEdit(s.id, s.name);
+                      }
+                    }}
+                  >
+                    {displayTitle}
+                  </div>
+                )}
+                <div className="list-item-sub">
+                  <span>{s.entries} 条记录</span>
+                  {s.is_running && <span className="badge running">运行中</span>}
+                </div>
+              </div>
+              {!isEditing && (
+                <div className="list-item-actions">
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    style={{ width: 24, height: 24 }}
+                    title={s.is_running ? "运行中的会话不可重命名" : "重命名会话"}
+                    aria-label="重命名会话"
+                    disabled={Boolean(s.is_running)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      beginEdit(s.id, s.name);
+                    }}
+                  >
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M17 3a2.85 2.85 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    style={{ width: 24, height: 24 }}
+                    title={s.is_running ? "运行中的会话不可删除" : "删除会话"}
+                    aria-label="删除会话"
+                    disabled={Boolean(s.is_running)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void store.deleteSession(s.id);
+                    }}
+                  >
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6" />
+                    </svg>
+                  </button>
+                </div>
+              )}
+            </div>
+          );
+        })
       )}
     </div>
   );
@@ -123,12 +205,57 @@ const ToolsPanel: React.FC<SidebarPanelProps> = ({ store }) => {
 
 const SettingsPanel: React.FC<SidebarPanelProps> = ({ store }) => {
   const health = store.health;
+  const [tokenInput, setTokenInput] = useState<string>(() => getAuthToken());
+
+  const saveToken = () => {
+    setAuthToken(tokenInput);
+    void store.refreshAll();
+  };
+
+  const clearToken = () => {
+    setTokenInput("");
+    setAuthToken(null);
+    void store.refreshAll();
+  };
+
+  const tokenSection = (
+    <div className="setting-row">
+      <span className="setting-label">API 鉴权 Token（可选）</span>
+      <div style={{ display: "flex", gap: 6, marginTop: 4 }}>
+        <input
+          type="password"
+          className="select-sm"
+          placeholder="匹配 --auth-token"
+          value={tokenInput}
+          onChange={(e) => setTokenInput(e.target.value)}
+          style={{ flex: 1, minWidth: 0 }}
+        />
+        <button type="button" className="btn btn-primary" onClick={saveToken} style={{ padding: "2px 8px", fontSize: 11 }}>
+          保存
+        </button>
+        {tokenInput && (
+          <button type="button" className="btn btn-ghost" onClick={clearToken} style={{ padding: "2px 6px", fontSize: 11 }}>
+            清除
+          </button>
+        )}
+      </div>
+    </div>
+  );
+
   if (!health) {
-    return <div style={{ color: "var(--text-muted)", fontSize: 12 }}>未连接后端服务</div>;
+    return (
+      <div>
+        <div style={{ color: "var(--text-muted)", fontSize: 12, marginBottom: 8 }}>
+          未连接后端服务（如服务端开启了 --auth-token，请先配置下方 Token）
+        </div>
+        {tokenSection}
+      </div>
+    );
   }
 
   return (
     <div>
+      {tokenSection}
       <div className="setting-row">
         <span className="setting-label">审批策略（Approval Policy）</span>
         <select

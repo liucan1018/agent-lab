@@ -8,17 +8,21 @@ export interface HealthResponse {
   approval: ApprovalPolicy;
   enable_shell: boolean;
   max_turns: number;
-  session_id: string;
+  session_id: string | null;
   running: boolean;
   tool_count: number;
   providers: string[];
+  running_sessions?: string[];
+  pending_approvals?: PendingApproval[];
 }
 
 export interface SessionSummary {
   id: string;
+  name?: string | null;
   created_at: string;
   entries: number;
   is_active: boolean;
+  is_running?: boolean;
 }
 
 export interface ToolInfo {
@@ -50,8 +54,9 @@ export interface TimelineMessage {
 }
 
 export interface SessionMessagesResponse {
-  session_id: string;
+  session_id: string | null;
   messages: TimelineMessage[];
+  event_seq?: number;
 }
 
 export interface ConfigUpdateRequest {
@@ -62,6 +67,7 @@ export interface ConfigUpdateRequest {
 
 export interface PendingApproval {
   approval_id: string;
+  session_id?: string;
   tool_name: string;
   args: Record<string, unknown>;
   timestamp: number;

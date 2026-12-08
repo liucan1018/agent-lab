@@ -92,11 +92,40 @@ def test_snapshot_retries_a_transient_windows_sharing_failure(tmp_path, monkeypa
 
     with monkeypatch.context() as scope:
         scope.setattr(os, "replace", replace)
-        session.add_message("assistant", "Committed")
+        session.save()
 
     assert len(attempts) == 2 and attempts[0] == attempts[1]
-    assert [m.content for m in Session.load(session.path).get_state().messages] == ["Initial", "Committed"]
+    assert [m.content for m in Session.load(session.path).get_state().messages] == ["Initial"]
     assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_session_incremental_operations_use_true_append_only_without_rewrite(tmp_path, monkeypatch):
+    session = Session(path=tmp_path / "append.jsonl")
+    e1 = session.add_message("user", "Root")
+
+    def forbid_replace(_src, _dst):
+        raise AssertionError("Incremental append operations must not trigger full-file os.replace")
+
+    with monkeypatch.context() as scope:
+        scope.setattr(os, "replace", forbid_replace)
+        e2 = session.add_message("assistant", "Reply A")
+        e3 = session.add_message("user", "Followup A")
+        session.rewind(e1.id)
+        e4 = session.add_message("assistant", "Branch B")
+        session.add_summary_cache(
+            "Summary B",
+            covered_count=1,
+            retained_tail=[],
+            tokens_before=42,
+        )
+        session.rewind(e4.id)
+
+    reloaded = Session.load(session.path)
+    assert reloaded.tree.current_id == e4.id
+    assert reloaded.compaction_floor == e4.id
+    assert [m.content for m in reloaded.get_current_path_messages()] == ["Root", "Branch B"]
+    assert reloaded.get_latest_compaction_cache()["summary"] == "Summary B"
+    assert e2.id in reloaded.tree.entries and e3.id in reloaded.tree.entries
 
 
 def test_session_images_round_trip_and_fork_across_directories(tmp_path):
@@ -132,3 +161,70 @@ def test_session_images_and_compaction_cache_enforce_the_same_directory(tmp_path
         reloaded.get_full_history_messages()
     with pytest.raises(ValueError, match="inside the images directory"):
         reloaded.get_latest_compaction_cache()
+
+
+def test_session_store_delete_cleans_associated_artifacts(tmp_path):
+    from core.session import SessionStore
+
+    store = SessionStore(workspace=tmp_path)
+    target = store.create()
+    other = store.create()
+
+    # 模拟关联的 tool-results 目录与子代理会话
+    tool_dir = target.path.parent / "tool-results" / target.path.name
+    tool_dir.mkdir(parents=True)
+    (tool_dir / "abc.txt").write_text("big output", encoding="utf-8")
+
+    subagents_dir = target.path.parent / "subagents"
+    child_of_target = Session(
+        path=subagents_dir / "agent-child-1.jsonl",
+        workspace=tmp_path,
+        metadata={"parent_session_id": target.id, "agent_type": "default"},
+    )
+    child_of_target.save()
+
+    child_of_other = Session(
+        path=subagents_dir / "agent-child-2.jsonl",
+        workspace=tmp_path,
+        metadata={"parent_session_id": other.id, "agent_type": "default"},
+    )
+    child_of_other.save()
+
+    store.delete(target.id)
+
+    assert not target.path.exists()
+    assert not tool_dir.exists()
+    assert not child_of_target.path.exists()
+    # 不影响其他会话及其子代理
+    assert other.path.exists()
+    assert child_of_other.path.exists()
+
+
+@pytest.mark.anyio
+async def test_memory_and_task_stores_preserve_concurrent_instance_writes(tmp_path):
+    from core.memory import MemoryStore
+    from core.task_store import TaskStore
+
+    mem_dir = tmp_path / "memory"
+    mem_a = MemoryStore(mem_dir)
+    mem_a.load_from_disk()
+    mem_b = MemoryStore(mem_dir)
+    mem_b.load_from_disk()
+
+    assert "Added" in mem_a.add("memory", "fact from A")
+    assert "Added" in mem_b.add("memory", "fact from B")
+
+    mem_check = MemoryStore(mem_dir)
+    mem_check.load_from_disk()
+    snapshot = mem_check.format_for_system_prompt("memory") or ""
+    assert "fact from A" in snapshot and "fact from B" in snapshot
+
+    task_a = TaskStore(tmp_path)
+    task_b = TaskStore(tmp_path)
+    t1 = await task_a.create("First task")
+    t2 = await task_b.create("Second task")
+    assert t1.id != t2.id
+
+    task_check = TaskStore(tmp_path)
+    subjects = {t.subject for t in task_check.list()}
+    assert subjects == {"First task", "Second task"}

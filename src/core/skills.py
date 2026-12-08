@@ -9,6 +9,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from xml.sax.saxutils import escape as _xml_escape
+from xml.sax.saxutils import quoteattr as _xml_quoteattr
 
 import yaml
 
@@ -136,8 +138,8 @@ class SkillManager:
         parts = ["<available_skills>"]
         for s in skills:
             parts.append("  <skill>")
-            parts.append(f"    <name>{s.name}</name>")
-            parts.append(f"    <description>{s.description}</description>")
+            parts.append(f"    <name>{_xml_escape(s.name)}</name>")
+            parts.append(f"    <description>{_xml_escape(s.description)}</description>")
             parts.append("  </skill>")
         if len(parts) == 1:
             return ""
@@ -151,5 +153,9 @@ class SkillManager:
         if skill is None:
             available = ", ".join(sorted(self.skills)) or "(none)"
             raise ValueError(f"Unknown skill '{name}'. Available: {available}")
-        block = f'<skill name="{skill.name}" location="{skill.file_path}">\n{skill.content}\n</skill>'
+        block = (
+            f"<skill name={_xml_quoteattr(skill.name)} "
+            f"location={_xml_quoteattr(str(skill.file_path))}>\n"
+            f"{skill.content}\n</skill>"
+        )
         return f"{block}\n\n{instructions}" if instructions else block

@@ -8,6 +8,8 @@ SubagentManager。加载协议：扩展文件定义 `def extension(api)`（或 d
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import hashlib
 import importlib.util
 import inspect
@@ -16,7 +18,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, overload
 
-from core.events import Event
+from core.events import Event, ToolsChanged
 from core.tools import Tool
 from core.tools import tool as _tool
 
@@ -34,6 +36,11 @@ class ExtensionAPI:
         self.agent = agent
         self._commands: dict[str, CommandHandler] = {}
         self._descriptions: dict[str, str] = {}
+        self._unsubscribers: list[Callable[[], None]] = []
+        self._hook_registrations: list[tuple[type, Callable[..., Any]]] = []
+        self._registered_tools: list[str] = []
+        self._disposers: list[Callable[[], Any]] = []
+        self._pending_events: list[Event] = []
 
     # ── 事件订阅 / Hook 拦截注册（支持 @api.on 作装饰器）────────
 
@@ -60,7 +67,8 @@ class ExtensionAPI:
                     if isinstance(event, target):
                         return h(event, self)
 
-                self.agent.subscribe(event_listener)
+                unsub = self.agent.subscribe(event_listener)
+                self._unsubscribers.append(unsub)
             else:
                 if inspect.iscoroutinefunction(h):
 
@@ -68,12 +76,14 @@ class ExtensionAPI:
                         return await h(hook_payload, self)
 
                     self.agent.hooks.register(target, wrapped_async)
+                    self._hook_registrations.append((target, wrapped_async))
                 else:
 
                     def wrapped_sync(hook_payload: Any) -> Any:
                         return h(hook_payload, self)
 
                     self.agent.hooks.register(target, wrapped_sync)
+                    self._hook_registrations.append((target, wrapped_sync))
             return h
 
         if handler is not None:
@@ -84,8 +94,29 @@ class ExtensionAPI:
     # ── 工具注册（复用 @tool）────────────────────────────────────────
 
     def register_tool(self, tool: Tool) -> None:
-        """注册工具 → agent.registry（撞名静默覆盖，registry 语义）。"""
+        """注册工具 → agent.registry，并入队 ToolsChanged 事件通知。"""
         self.agent.registry.register(tool)
+        if tool.name not in self._registered_tools:
+            self._registered_tools.append(tool.name)
+        self._pending_events.append(ToolsChanged(action="registered", name=tool.name))
+
+    def unregister_tool(self, name: str) -> None:
+        """注销工具 → agent.registry，并入队 ToolsChanged 事件通知。"""
+        self.agent.registry.unregister(name)
+        if name in self._registered_tools:
+            self._registered_tools.remove(name)
+        self._pending_events.append(ToolsChanged(action="unregistered", name=name))
+
+    def on_dispose(self, callback: Callable[[], Any]) -> None:
+        """注册扩展卸载/关闭时的清理回调（支持同步或异步函数）。"""
+        self._disposers.append(callback)
+
+    async def flush_events(self) -> None:
+        """将扩展注册阶段产生的 ToolsChanged 等事件异步分发给 Agent 订阅者。"""
+        pending = list(self._pending_events)
+        self._pending_events.clear()
+        for ev in pending:
+            await self.agent._notify(ev)
 
     def tool(self, **kwargs: Any):
         """@api.tool(description=...) 装饰器：@tool 包装 + register_tool。"""
@@ -175,6 +206,47 @@ class ExtensionManager:
             extension_func(self.api)
         key = path.name if path.name not in self.extensions else str(resolved)
         self.extensions[key] = module
+        await self.api.flush_events()
+
+    async def aclose(self) -> None:
+        """卸载已加载扩展：逆序执行清理回调与模块 teardown，并回收事件订阅、Hook 与注册工具。"""
+        for disposer in reversed(self.api._disposers):
+            try:
+                res = disposer()
+                if inspect.isawaitable(res):
+                    await res
+            except Exception as exc:
+                logger.warning("Extension dispose callback failed: %s", exc, exc_info=True)
+        self.api._disposers.clear()
+
+        for module in reversed(list(self.extensions.values())):
+            teardown = getattr(module, "teardown", None) or getattr(module, "cleanup", None)
+            if callable(teardown):
+                try:
+                    sig = inspect.signature(teardown)
+                    res = teardown(self.api) if len(sig.parameters) > 0 else teardown()
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception as exc:
+                    logger.warning("Extension teardown failed: %s", exc, exc_info=True)
+
+        for unsub in self.api._unsubscribers:
+            with contextlib.suppress(Exception):
+                unsub()
+        self.api._unsubscribers.clear()
+
+        for hook_cls, cb in self.api._hook_registrations:
+            with contextlib.suppress(Exception):
+                self.agent.hooks.unregister(hook_cls, cb)
+        self.api._hook_registrations.clear()
+
+        for tool_name in list(self.api._registered_tools):
+            self.api.unregister_tool(tool_name)
+        await self.api.flush_events()
+
+        self.api._commands.clear()
+        self.api._descriptions.clear()
+        self.extensions.clear()
 
     async def load(self) -> None:
         """遍历 self._dirs 逐个 load_extension；单个失败仅记录告警不抛（隔离坏扩展）。"""

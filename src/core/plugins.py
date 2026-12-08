@@ -200,5 +200,5 @@ class PluginManager:
         return [p.agents_dir for p in self.plugins.values() if p.enabled and p.agents_dir]
 
     def get_mcp_config_paths(self) -> list[Path]:
-        """收集所有启用插件的 .mcp.json 配置文件路径。"""
+        """收集所有启用插件的 .mcp.json 配置文件路径（仅做清单发现，需由上层 MCP 客户端按需接入）。"""
         return [p.mcp_config_path for p in self.plugins.values() if p.enabled and p.mcp_config_path]

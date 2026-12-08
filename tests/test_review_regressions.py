@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from core.agent import Agent
-from core.checks.fakes import FakeLLM
+from tests.core.fakes import FakeLLM
 from core.context import SUMMARY_MESSAGE_PREFIX, ContextManager
 from core.ecosystem import AgentEcosystem
 from core.events import ToolExecutionEnd
@@ -246,3 +246,86 @@ def test_extension_manager_ahandle_command_supports_async(tmp_path: Path) -> Non
         assert agent.skills == []
 
     asyncio.run(run())
+
+
+def test_context_cached_view_does_not_drop_history_on_repeated_short_message() -> None:
+    ctx = ContextManager(budget=10_000, llm=FakeLLM([]))
+    ctx._summary = "earlier summary"
+    ctx._covered_count = 2
+    ctx._retained_tail = [Message(role="user", content="ok").model_dump()]
+
+    messages = [
+        Message(role="system", content="sys"),
+        Message(role="user", content="old"),
+        Message(role="user", content="ok"),
+        Message(role="assistant", content="important intermediate answer"),
+        Message(role="user", content="ok"),
+    ]
+    view = ctx._build_cached_view(messages)
+    contents = [m.content for m in view]
+    assert "important intermediate answer" in contents
+    assert contents.count("ok") == 2
+
+
+def test_session_load_preserves_rewind_branch_after_save_and_compaction(tmp_path: Path) -> None:
+    path = tmp_path / "branch.jsonl"
+    session = Session(path=path, workspace=tmp_path)
+    e1 = session.add_message("user", "m1")
+    session.add_message("assistant", "m2")
+    session.rewind(e1.id)
+    session.save()
+    session.add_summary_cache(
+        "summary text",
+        covered_count=1,
+        retained_tail=[],
+        tokens_before=10,
+    )
+
+    reloaded = Session.load(path, workspace=tmp_path)
+    assert reloaded.tree.current_id == e1.id
+
+
+def test_shell_sanitized_env_strips_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_lab.tools.shell import _build_sanitized_env
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret")
+    monkeypatch.setenv("AGENT_LAB_WEB_TOKEN", "web-secret")
+    monkeypatch.setenv("CUSTOM_SAFE_VAR", "visible")
+
+    sanitized = _build_sanitized_env()
+    assert "OPENAI_API_KEY" not in sanitized
+    assert "AGENT_LAB_WEB_TOKEN" not in sanitized
+    assert sanitized.get("CUSTOM_SAFE_VAR") == "visible"
+
+
+def test_web_service_config_cannot_relax_startup_security_baseline(tmp_path: Path) -> None:
+    from agent_lab.app import CodingAssistant, CodingAssistantConfig
+    from agent_lab.web.schemas import ConfigUpdateRequest
+    from agent_lab.web.service import WebAgentService
+
+    async def run() -> None:
+        assistant = CodingAssistant(
+            CodingAssistantConfig(workspace=tmp_path, approval="ask", enable_shell=False),
+            llm=FakeLLM([]),
+            ecosystem=AgentEcosystem.empty(),
+        )
+        svc = WebAgentService(assistant=assistant)
+        with pytest.raises(PermissionError):
+            await svc.update_config(ConfigUpdateRequest(approval="auto"))
+        with pytest.raises(PermissionError):
+            await svc.update_config(ConfigUpdateRequest(enable_shell=True))
+
+    asyncio.run(run())
+
+
+def test_auth_manager_concurrent_refresh_reuses_rotated_credential(tmp_path: Path) -> None:
+    import time
+    from llm.auth import AuthManager
+
+    manager = AuthManager(tmp_path / "auth.json")
+    future_ms = int(time.time() * 1000) + 3_600_000
+    manager.set_oauth("antigravity", "fresh-token", "refresh", future_ms, client_id="cid", client_secret="csec")
+
+    # 模拟第二个并发请求拿着过期前的 expected_access 进入 refresh_oauth
+    result = manager.refresh_oauth("antigravity", expected_access="stale-token")
+    assert result.access.get_secret_value() == "fresh-token"

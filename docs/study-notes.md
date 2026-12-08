@@ -31,8 +31,8 @@
 # 1. 安装健康检查
 uv run --locked --offline agent-lab
 
-# 2. 运行全部单元测试与核心运行时自检套件
-uv run --locked --offline pytest -q tests src/core/checks
+# 2. 运行全部单元测试与核心运行时套件
+uv run --locked --offline pytest -q tests
 
 # 3. 运行本地端到端工具流追踪示例（模拟 SSE + 临时会话）
 uv run --locked --offline python -X utf8 docs/examples/trace_tool_flow.py
@@ -378,10 +378,10 @@ flowchart TD
 | 实验编号 | 实验目标 | 离线运行命令 / 练习方式 |
 | :--- | :--- | :--- |
 | **实验 1** | 验证流式聚合 Never-Throw 与取消行为 | `uv run --locked --offline pytest -v tests/test_stream.py` |
-| **实验 2** | 观察并发/串行工具调度与写工具超时守卫 | `uv run --locked --offline pytest -v src/core/checks/test_tools.py` |
-| **实验 3** | 体验 JSONL 分支 `rewind`、`fork` 与乐观锁冲突 | `uv run --locked --offline pytest -v src/core/checks/test_session.py` |
-| **实验 4** | 观察双层循环、Hooks、压缩与历史自愈 | `uv run --locked --offline pytest -v src/core/checks/test_agent_runtime.py` |
-| **实验 5** | 动手改造练习（基于 `src/core/checks/fakes.py`） | 尝试编写一个最小脚本：用 `FakeLLM` 模拟先返回 `tool_calls`、挂载一个 `ToolCallHook` 阻断该工具，观察主循环如何合成错误 `tool` 消息并进入下一轮。 |
+| **实验 2** | 观察并发/串行工具调度与写工具超时守卫 | `uv run --locked --offline pytest -v tests/core/test_tools.py` |
+| **实验 3** | 体验 JSONL 分支 `rewind`、`fork` 与乐观锁冲突 | `uv run --locked --offline pytest -v tests/core/test_session.py` |
+| **实验 4** | 观察双层循环、Hooks、压缩与历史自愈 | `uv run --locked --offline pytest -v tests/core/test_agent_runtime.py` |
+| **实验 5** | 动手改造练习（基于 `tests/core/fakes.py`） | 尝试编写一个最小脚本：用 `FakeLLM` 模拟先返回 `tool_calls`、挂载一个 `ToolCallHook` 阻断该工具，观察主循环如何合成错误 `tool` 消息并进入下一轮。 |
 
 ---
 

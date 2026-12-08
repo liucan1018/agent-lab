@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from collections.abc import AsyncIterator
 from contextlib import suppress
 from typing import Any
@@ -19,7 +20,15 @@ from .events import (
     ThinkingDeltaEvent,
     ToolCallDoneEvent,
 )
-from .models import Message, Response, StreamChunk, ToolCall, TurnOutcome, normalize_finish_reason
+from .models import (
+    Message,
+    MessageRole,
+    Response,
+    StreamChunk,
+    ToolCall,
+    TurnOutcome,
+    normalize_finish_reason,
+)
 
 __all__ = ["StreamAccumulator"]
 
@@ -31,8 +40,8 @@ class _StreamCancelled(Exception):
 class StreamAccumulator:
     """流式累加器：维护单次请求的流式累加状态并输出高阶事件。"""
 
-    def __init__(self, role: str = "assistant") -> None:
-        self.role = role
+    def __init__(self, role: MessageRole = "assistant") -> None:
+        self.role: MessageRole = role
         self.content: str = ""
         self.metadata: dict[str, Any] = {}
         self.started: bool = False
@@ -232,7 +241,10 @@ class StreamAccumulator:
             finally:
                 close = getattr(source, "aclose", None)
                 if callable(close):
-                    await close()
+                    with suppress(Exception):
+                        result = close()
+                        if inspect.isawaitable(result):
+                            await result
             if not self.started:
                 self.started = True
                 yield StreamStartEvent(partial=self._snapshot())

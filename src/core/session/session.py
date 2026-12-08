@@ -24,6 +24,7 @@ from llm import Message, MessageContent
 
 from .entries import (
     CompactionEntry,
+    LeafEntry,
     MessageEntry,
     SessionEntry,
     SessionHeaderEntry,
@@ -95,7 +96,8 @@ class SessionTree:
 
     @classmethod
     def from_jsonl_iter(cls, lines: Iterable[str]) -> SessionTree:
-        """从迭代器恢复树。中途某行损坏抛 ValueError（带行号），尾行由 load 处理。"""
+        """从迭代器恢复树（支持 LeafEntry 指针跳转与 CompactionEntry 不移动 current_id）。
+        中途某行损坏抛 ValueError（带行号），尾行由 load 处理。"""
         tree = cls()
         for idx, line in enumerate(
             lines, start=2
@@ -107,7 +109,13 @@ class SessionTree:
                 entry = entry_from_json_line(line)
             except Exception as exc:
                 raise ValueError(f"Corrupted entry at line {idx}: {exc}") from exc
+            if isinstance(entry, LeafEntry):
+                if entry.leaf_id in tree.entries:
+                    tree.current_id = entry.leaf_id
+                continue
             tree.entries[entry.id] = entry
+            if isinstance(entry, CompactionEntry):
+                continue
             tree.current_id = entry.id
             if tree.root_id is None:
                 tree.root_id = entry.id
@@ -178,8 +186,37 @@ class Session:
             except Exception:
                 tree_lines = tree_lines[:-1]
 
-        tree = SessionTree.from_jsonl_iter(tree_lines)
         meta = dict(getattr(first_entry, "metadata", {}) or {})
+        snapshot_entries = meta.get("snapshot_entries")
+        has_snapshot_count = isinstance(snapshot_entries, int) and snapshot_entries >= 0
+
+        tree = SessionTree()
+        saw_leaf_entry = False
+        replayed_compaction_floor: str | None = None
+        for offset, line in enumerate(tree_lines):
+            idx = offset + 2
+            if has_snapshot_count and offset == snapshot_entries:
+                cur = meta.get("current_id")
+                if isinstance(cur, str) and cur in tree.entries:
+                    tree.current_id = cur
+            try:
+                entry = entry_from_json_line(line)
+            except Exception as exc:
+                raise ValueError(f"Corrupted entry at line {idx}: {exc}") from exc
+            if isinstance(entry, LeafEntry):
+                saw_leaf_entry = True
+                if entry.leaf_id in tree.entries:
+                    tree.current_id = entry.leaf_id
+                continue
+            tree.entries[entry.id] = entry
+            if isinstance(entry, CompactionEntry):
+                if entry.parent_id is not None:
+                    replayed_compaction_floor = entry.parent_id
+                continue
+            tree.current_id = entry.id
+            if tree.root_id is None:
+                tree.root_id = entry.id
+
         if getattr(first_entry, "name", None):
             meta["name"] = first_entry.name
         if getattr(first_entry, "title", None):
@@ -194,10 +231,18 @@ class Session:
                     meta["name"] = sub_name
                     meta["title"] = sub_name
 
-        # 优先恢复 current_id / root_id
-        cur = meta.get("current_id")
-        if isinstance(cur, str) and cur in tree.entries:
-            tree.current_id = cur
+        appended_after_snapshot = (
+            has_snapshot_count and len(tree_lines) > snapshot_entries
+        ) or saw_leaf_entry
+
+        # 快照尾部恰好等于 snapshot_entries 或旧版无 snapshot_entries 的全量快照文件：
+        # 以首行 metadata["current_id"] 恢复当前分支指针。
+        if (has_snapshot_count and len(tree_lines) <= snapshot_entries) or (
+            not has_snapshot_count and not saw_leaf_entry
+        ):
+            cur = meta.get("current_id")
+            if isinstance(cur, str) and cur in tree.entries:
+                tree.current_id = cur
         root = meta.get("root_id")
         if isinstance(root, str) and root in tree.entries:
             tree.root_id = root
@@ -216,11 +261,14 @@ class Session:
             else datetime.now().isoformat()
         )
         session.tree = tree
-        session.compaction_floor = meta.get("compaction_floor")
+        if appended_after_snapshot and replayed_compaction_floor is not None:
+            session.compaction_floor = replayed_compaction_floor
+        else:
+            session.compaction_floor = meta.get("compaction_floor") or replayed_compaction_floor
         session.metadata = {
             k: v
             for k, v in meta.items()
-            if k not in ("current_id", "root_id", "compaction_floor")
+            if k not in ("current_id", "root_id", "compaction_floor", "snapshot_entries")
         }
         session._revision = hashlib.sha256(data).digest()
         return session
@@ -232,10 +280,11 @@ class Session:
         parent_id: str | None = None,
         **metadata: Any,
     ) -> MessageEntry:
-        """加到树 + save()。"""
-        with self._edit():
+        """加到树并 O(1) 追加落盘（首次建文件时原子写入头节点）。"""
+        with self._edit() as appended:
             entry = self.tree.add_entry(role, content, parent_id, **metadata)
             entry.message = self._hydrate_message_images(entry.message)
+            appended.append(entry)
         return entry
 
     def _hydrate_message_images(self, message: Message) -> Message:
@@ -299,10 +348,11 @@ class Session:
             replaces_entry_ids=[],
             metadata=metadata,
         )
-        with self._edit():
+        with self._edit() as appended:
             entry.parent_id = self.tree.current_id
             self.tree.entries[entry.id] = entry
             self.compaction_floor = self.tree.current_id
+            appended.append(entry)
 
     def get_full_history_messages(self) -> list[Message]:
         """完整对话历史（等同于 get_current_path_messages，排除非 MessageEntry 节点）。"""
@@ -342,14 +392,15 @@ class Session:
         }
 
     def rewind(self, entry_id: str) -> None:
-        """移动 current 指针（旧分支保留）+ save。压缩后只能回 floor（含）之后，否则 ValueError。"""
-        with self._edit():
+        """移动 current 指针（旧分支保留）并追加 LeafEntry 落盘。压缩后只能回 floor（含）之后，否则 ValueError。"""
+        with self._edit() as appended:
             if self.compaction_floor is not None and not self._after_floor(entry_id):
                 raise ValueError(
                     f"Cannot rewind past compaction floor {self.compaction_floor}: "
                     f"entry {entry_id} is prior to compacted history"
                 )
             self.tree.rewind(entry_id)
+            appended.append(LeafEntry(parent_id=entry_id, leaf_id=entry_id))
 
     def _after_floor(self, entry_id: str) -> bool:
         """entry_id 是否在 compaction_floor（含）之后长出的节点：等于 floor，或沿 parent 链能走到 floor。"""
@@ -367,13 +418,41 @@ class Session:
         with self._edit():
             pass
 
+    @property
+    def name(self) -> str | None:
+        val = self.metadata.get("name") or self.metadata.get("title")
+        return val if isinstance(val, str) and val.strip() else None
+
+    def set_name(self, name: str | None) -> str | None:
+        """设置或清除会话自定义名称（原子更新首行快照）。"""
+        cleaned = name.strip() if isinstance(name, str) else ""
+        normalized = cleaned or None
+        with self._edit():
+            if normalized is None:
+                self.metadata.pop("name", None)
+                self.metadata.pop("title", None)
+            else:
+                self.metadata["name"] = normalized
+                self.metadata["title"] = normalized
+        return normalized
+
     @contextmanager
-    def _edit(self) -> Iterator[None]:
+    def _edit(self) -> Iterator[list[SessionEntry]]:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._file_lock:
+            hasher = hashlib.sha256()
+            ends_with_newline = True
+            file_exists = False
             try:
                 with self.path.open("rb") as current:
-                    revision = hashlib.file_digest(current, "sha256").digest()
+                    file_exists = True
+                    last_byte = b""
+                    while chunk := current.read(65536):
+                        hasher.update(chunk)
+                        last_byte = chunk[-1:]
+                    if last_byte:
+                        ends_with_newline = last_byte == b"\n"
+                revision: bytes | None = hasher.digest()
             except FileNotFoundError:
                 revision = None
             if revision != self._revision:
@@ -386,9 +465,15 @@ class Session:
             current_id, root_id = tree.current_id, tree.root_id
             compaction_floor, cwd = self.compaction_floor, self.cwd
             metadata = self.metadata.copy()
+            appended: list[SessionEntry] = []
             try:
-                yield
-                self._write_snapshot()
+                yield appended
+                if file_exists and self._revision is not None and appended:
+                    self._append_entries(
+                        appended, hasher=hasher, needs_leading_newline=not ends_with_newline
+                    )
+                else:
+                    self._write_snapshot()
             except BaseException:
                 self.tree = tree
                 tree.entries.clear()
@@ -399,11 +484,34 @@ class Session:
                 self.metadata.update(metadata)
                 raise
 
+    def _append_entries(
+        self,
+        entries: list[SessionEntry],
+        *,
+        hasher: Any,
+        needs_leading_newline: bool = False,
+    ) -> None:
+        """O(1) 增量追加新条目至 JSONL 末尾（先内存序列化防半写，再 append + fsync）。"""
+        chunks: list[bytes] = []
+        if needs_leading_newline:
+            chunks.append(b"\n")
+        for entry in entries:
+            record = entry_to_json_line(entry, assets_dir=self.path.parent)
+            chunks.append((record + "\n").encode("utf-8"))
+        payload = b"".join(chunks)
+        with self.path.open("ab") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        hasher.update(payload)
+        self._revision = hasher.digest()
+
     def _write_snapshot(self) -> None:
         meta = dict(self.metadata)
         meta["current_id"] = self.tree.current_id
         meta["root_id"] = self.tree.root_id
         meta["compaction_floor"] = self.compaction_floor
+        meta["snapshot_entries"] = len(self.tree.entries)
 
         created_at_val: float | None = None
         try:
@@ -456,9 +564,10 @@ class Session:
                 temp_path.unlink(missing_ok=True)
 
     def append_entry(self, entry: SessionEntry) -> None:
-        """追加一条任意多态 SessionEntry 并原子持久化。"""
-        with self._edit():
-            if isinstance(entry, SessionInfoEntry):
+        """追加一条任意多态 SessionEntry（普通条目 O(1) 追加，头信息变更重写快照）。"""
+        with self._edit() as appended:
+            is_info = isinstance(entry, SessionInfoEntry)
+            if is_info:
                 name_val = entry.name or entry.title
                 if name_val:
                     self.metadata["name"] = name_val
@@ -471,6 +580,8 @@ class Session:
             if self.tree.root_id is None:
                 self.tree.root_id = entry.id
             self.tree.current_id = entry.id
+            if not is_info:
+                appended.append(entry)
 
     def reset(self) -> None:
         """清空树 + 原子重写（纯对话，不含 system）。唯一破坏性操作。"""

@@ -11,7 +11,7 @@ from __future__ import annotations
 import contextlib
 import inspect
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -102,6 +102,17 @@ class HookRegistry:
         """移除 hook 回调。"""
         with contextlib.suppress(ValueError):
             self._handlers.get(hook_cls, []).remove(callback)
+
+    def iter_hooks(
+        self, hook_types: Sequence[type] | None = None
+    ) -> list[tuple[type, Callable[..., Any]]]:
+        """导出已注册的 (hook_cls, callback) 列表（可按类型过滤，供子代理继承安全门禁）。"""
+        types = tuple(hook_types) if hook_types is not None else tuple(self._handlers)
+        return [
+            (hook_cls, cb)
+            for hook_cls in types
+            for cb in self._handlers.get(hook_cls, ())
+        ]
 
     @staticmethod
     def _apply_to_payload(payload: Any, result: HookResult) -> Any:

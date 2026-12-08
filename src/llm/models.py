@@ -107,11 +107,12 @@ ContentBlock = Annotated[
     Field(discriminator="type"),
 ]
 
+MessageRole = Literal["system", "developer", "user", "assistant", "tool"]
 MessageContent = str | list[ContentBlock]
 
 
 class Message(BaseModel):
-    role: Literal["system", "developer", "user", "assistant", "tool"]
+    role: MessageRole
     content: MessageContent
     metadata: dict[str, Any] | None = None
 
@@ -356,7 +357,7 @@ class Response(BaseModel):
 
     def to_message(
         self,
-        role: Literal["system", "developer", "user", "assistant", "tool"] = "assistant",
+        role: MessageRole = "assistant",
         stop_reason: str | None = None,
     ) -> Message:
         """将模型层完整响应直接转换为标准 Message 实体，彻底消除调度层手动累加拼装。"""
