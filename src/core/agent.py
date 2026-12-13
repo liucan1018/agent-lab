@@ -5,7 +5,7 @@ import contextlib
 import copy
 import inspect
 from collections.abc import AsyncIterator, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -22,7 +22,6 @@ from core.extensions import ExtensionManager
 from core.hooks import (
     AgentStartHook,
     HookRegistry,
-    HookResult,
     UserInputHook,
 )
 from core.loop import DEFAULT_MAX_TURNS, CancellationToken, run_agent_loop
@@ -39,7 +38,6 @@ from core.tool_history import clean_provider_context
 from core.tools import Tool
 from llm.client import LLM
 from llm.models import Message, MessageContent, TurnOutcome
-
 
 _UNSET: Any = object()
 
@@ -66,9 +64,13 @@ class AgentConfig:
     max_turns: int = DEFAULT_MAX_TURNS
     ecosystem: AgentEcosystem | None = None
 
+    def _with_overrides(self, **options: Any) -> AgentConfig:
+        """只忽略未传入的选项，显式 None 和 False 均可覆盖已有值。"""
+        return replace(self, **{key: value for key, value in options.items() if value is not _UNSET})
+
 
 class Agent:
-    """单层 Agent：持有 llm / 工具注册表 / 消息，内联 ReAct 异步循环。"""
+    """装配运行时，协调输入钩子、核心循环、会话写入和事件订阅。"""
 
     # ── 构造与装配 ──────────────────────────────────────────
 
@@ -79,56 +81,48 @@ class Agent:
         tools: list[Tool],
         session: Session,
         config: AgentConfig | None = None,
-        system_prompt: Any = _UNSET,
-        context_budget: Any = _UNSET,
-        keep_recent_tokens: Any = _UNSET,
-        context_manager_factory: Any = _UNSET,
-        skill_dirs: Any = _UNSET,
-        model: Any = _UNSET,
-        subagent_dirs: Any = _UNSET,
-        extension_dirs: Any = _UNSET,
-        plugin_dirs: Any = _UNSET,
-        memory_dir: Any = _UNSET,
-        task_store: Any = _UNSET,
-        steering_mode: Any = _UNSET,
-        followup_mode: Any = _UNSET,
-        hooks: Any = _UNSET,
-        retry_policy: Any = _UNSET,
-        max_turns: Any = _UNSET,
-        ecosystem: Any = _UNSET,
+        system_prompt: str | None = _UNSET,
+        context_budget: int | None = _UNSET,
+        keep_recent_tokens: int | None = _UNSET,
+        context_manager_factory: Callable[..., ContextManager] = _UNSET,
+        skill_dirs: Sequence[str | Path] | None = _UNSET,
+        model: str | None = _UNSET,
+        subagent_dirs: Sequence[str | Path] | None = _UNSET,
+        extension_dirs: Sequence[str | Path] | None = _UNSET,
+        plugin_dirs: Sequence[str | Path] | None = _UNSET,
+        memory_dir: str | Path | None | Literal[False] = _UNSET,
+        task_store: TaskStore | Path | str | None | Literal[False] = _UNSET,
+        steering_mode: Literal["one-at-a-time", "all"] = _UNSET,
+        followup_mode: Literal["one-at-a-time", "all"] = _UNSET,
+        hooks: Sequence[tuple[type, Callable[..., Any]]] | None = _UNSET,
+        retry_policy: AutoRetryPolicy | None = _UNSET,
+        max_turns: int = _UNSET,
+        ecosystem: AgentEcosystem | None = _UNSET,
     ):
-        base = config or AgentConfig()
-        resolved = AgentConfig(
-            system_prompt=base.system_prompt if system_prompt is _UNSET else system_prompt,
-            model=base.model if model is _UNSET else model,
-            context_budget=base.context_budget if context_budget is _UNSET else context_budget,
-            keep_recent_tokens=base.keep_recent_tokens if keep_recent_tokens is _UNSET else keep_recent_tokens,
-            context_manager_factory=(
-                base.context_manager_factory
-                if context_manager_factory is _UNSET
-                else context_manager_factory
-            ),
-            skill_dirs=base.skill_dirs if skill_dirs is _UNSET else skill_dirs,
-            subagent_dirs=base.subagent_dirs if subagent_dirs is _UNSET else subagent_dirs,
-            extension_dirs=base.extension_dirs if extension_dirs is _UNSET else extension_dirs,
-            plugin_dirs=base.plugin_dirs if plugin_dirs is _UNSET else plugin_dirs,
-            memory_dir=base.memory_dir if memory_dir is _UNSET else memory_dir,
-            task_store=base.task_store if task_store is _UNSET else task_store,
-            steering_mode=base.steering_mode if steering_mode is _UNSET else steering_mode,
-            followup_mode=base.followup_mode if followup_mode is _UNSET else followup_mode,
-            hooks=base.hooks if hooks is _UNSET else hooks,
-            retry_policy=base.retry_policy if retry_policy is _UNSET else retry_policy,
-            max_turns=base.max_turns if max_turns is _UNSET else max_turns,
-            ecosystem=base.ecosystem if ecosystem is _UNSET else ecosystem,
+        resolved = (config or AgentConfig())._with_overrides(
+            system_prompt=system_prompt,
+            context_budget=context_budget,
+            keep_recent_tokens=keep_recent_tokens,
+            context_manager_factory=context_manager_factory,
+            skill_dirs=skill_dirs,
+            model=model,
+            subagent_dirs=subagent_dirs,
+            extension_dirs=extension_dirs,
+            plugin_dirs=plugin_dirs,
+            memory_dir=memory_dir,
+            task_store=task_store,
+            steering_mode=steering_mode,
+            followup_mode=followup_mode,
+            hooks=hooks,
+            retry_policy=retry_policy,
+            max_turns=max_turns,
+            ecosystem=ecosystem,
         )
-
         self.config = resolved
         self.llm = llm
         self.model = resolved.model  # 缺省 inherit：None 时 llm.chat 用 LLM 自身配置
         self.session = session
         self._system_prompt = resolved.system_prompt  # 保存，reset 重拼用
-        self._aborted = False  # 中止状态标记
-        self._running = False  # 运行中防重入标记
         self._current_signal: CancellationToken | None = None
         self._subscribers: list[Callable[[Event], Any]] = []
         self.hooks = HookRegistry()
@@ -256,11 +250,10 @@ class Agent:
     @property
     def is_running(self) -> bool:
         """当前是否正在执行 prompt_stream 轮次。"""
-        return self._running
+        return self._current_signal is not None
 
     def abort(self) -> None:
         """中止当前运行中的任务（取消流式输出，丢弃未完成半截文本并清空干预队列）。"""
-        self._aborted = True
         if self._current_signal is not None:
             self._current_signal.cancel()
         self.message_queue.clear()
@@ -297,15 +290,11 @@ class Agent:
 
     def _get_steering_messages(self) -> Sequence[MessageContent]:
         """为底层循环提取当前排队的 steer 消息。"""
-        if self.message_queue.has_steering():
-            return [m.content for m in self.message_queue.get_steering_messages()]
-        return []
+        return [m.content for m in self.message_queue.get_steering_messages()]
 
     def _get_follow_up_messages(self) -> Sequence[MessageContent]:
         """为底层循环提取当前排队的 follow-up 消息。"""
-        if self.message_queue.has_followup():
-            return [m.content for m in self.message_queue.get_followup_messages()]
-        return []
+        return [m.content for m in self.message_queue.get_followup_messages()]
 
     async def initialize(self) -> None:
         """显式初始化延迟加载的扩展（幂等）。"""
@@ -320,82 +309,56 @@ class Agent:
             self._extensions_loaded = False
         await self.background_runner.cancel_all()
 
+    def _blocked(self, reason: str | None) -> AgentEnd:
+        return AgentEnd(
+            messages=list(self.messages),
+            final_text=f"(blocked: {reason})" if reason else "(blocked)",
+            iterations=0,
+            stop_reason="blocked",
+        )
+
+    async def _prepare_run(self, user_input: MessageContent) -> tuple[Message, str] | AgentEnd:
+        """钩子可在输入落盘前阻断请求，系统提示改写只对本次运行生效。"""
+        prompt = Message(role="user", content=user_input)
+        decision = await self.hooks.emit(UserInputHook(input_content=copy.deepcopy(prompt.content)))
+        if decision is not None:
+            if decision.block:
+                return self._blocked(decision.reason)
+            if decision.updated_input is not None:
+                prompt.content = copy.deepcopy(decision.updated_input)
+
+        # 每次从当前分支恢复，避免回退后继续使用旧历史或上轮临时提示。
+        restored = self._base_system_messages + self.session.get_full_history_messages()
+        self.messages = clean_provider_context(restored)
+        system_prompt = next((m.text_content for m in self.messages if m.role == "system"), self.system_prompt or "")
+        decision = await self.hooks.emit(AgentStartHook(system_prompt=system_prompt))
+        if decision is not None:
+            if decision.block:
+                return self._blocked(decision.reason)
+            if decision.updated_system_prompt is not None:
+                system_prompt = decision.updated_system_prompt
+                if self.messages and self.messages[0].role == "system":
+                    self.messages[0] = Message(role="system", content=system_prompt)
+                elif system_prompt:
+                    self.messages.insert(0, Message(role="system", content=system_prompt))
+        return prompt, system_prompt
+
     async def prompt_stream(self, user_input: MessageContent) -> AsyncIterator[Event]:
-        """原生事件流一等公民接口：调用 run_agent_loop 执行 ReAct 循环，逐一产生生命周期事件，并更新 session 与 messages。"""
-        if self._running:
+        """驱动一次运行，按落盘、通知订阅者、交给调用方的顺序发布事件。"""
+        if self.is_running:
             raise RuntimeError(
                 "Agent is already running; wait for the current turn to complete or call abort() first."
             )
-        self._running = True
-        self._aborted = False
         self._current_signal = CancellationToken()
-
         try:
             await self.initialize()
+            prepared = await self._prepare_run(user_input)
+            if isinstance(prepared, AgentEnd):
+                await self._notify(prepared)
+                yield prepared
+                return
 
-            # ── Hook 1: UserInputHook 拦截与改写（在进入 Session 和消息历史之前触发）
-            prompt = Message(role="user", content=user_input)
-            user_input_decision = await self.hooks.emit(
-                UserInputHook(input_content=copy.deepcopy(prompt.content))
-            )
-            if isinstance(user_input_decision, HookResult):
-                if user_input_decision.block:
-                    reason = (
-                        f": {user_input_decision.reason}"
-                        if user_input_decision.reason
-                        else ""
-                    )
-                    end_ev = AgentEnd(
-                        messages=list(self.messages),
-                        final_text=f"(blocked{reason})",
-                        iterations=0,
-                        stop_reason="blocked",
-                    )
-                    await self._notify(end_ev)
-                    yield end_ev
-                    return
-                if user_input_decision.updated_input is not None:
-                    prompt.content = copy.deepcopy(user_input_decision.updated_input)
-
-            # 同步到 session 当前指针：rewind 后同 Agent 续跑时，内存 transcript 以文件为准。
-            # 始终基于初始 _base_system_messages 重建，避免单次 AgentStartHook 改写永久污染后续轮次。
-            system = list(self._base_system_messages)
-            restored = system + self.session.get_full_history_messages()
-            # 对齐 Tau: 执行对话历史自愈与清洗，剔除无效断头，保证送入模型的转录本闭合
-            self.messages = clean_provider_context(restored)
-
-            # 准备 system_prompt
-            system_prompt = self.system_prompt or ""
-            system_msgs = [m for m in self.messages if m.role == "system"]
-            if system_msgs:
-                system_prompt = system_msgs[0].text_content
-
-            # ── Hook 2: AgentStartHook 拦截启动或动态重写 system_prompt
-            start_decision = await self.hooks.emit(
-                AgentStartHook(system_prompt=system_prompt)
-            )
-            if isinstance(start_decision, HookResult):
-                if start_decision.block:
-                    reason = f": {start_decision.reason}" if start_decision.reason else ""
-                    end_ev = AgentEnd(
-                        messages=list(self.messages),
-                        final_text=f"(blocked{reason})",
-                        iterations=0,
-                        stop_reason="blocked",
-                    )
-                    await self._notify(end_ev)
-                    yield end_ev
-                    return
-                if start_decision.updated_system_prompt is not None:
-                    system_prompt = start_decision.updated_system_prompt
-                    if self.messages and self.messages[0].role == "system":
-                        self.messages[0] = Message(role="system", content=system_prompt)
-                    elif system_prompt:
-                        self.messages.insert(
-                            0, Message(role="system", content=system_prompt)
-                        )
-
-            # 委托核心 ReAct 纯函数微内核驱动事件流
+            prompt, system_prompt = prepared
             loop_gen = run_agent_loop(
                 llm=self.llm,
                 messages=self.messages,
@@ -415,54 +378,28 @@ class Agent:
             )
 
             async for event in loop_gen:
-                # 同步 Session 状态与压缩写回
-                if isinstance(event, MessageEnd):
-                    msg = event.message
-                    is_cancelled_partial_text = (
-                        msg.role == "assistant"
-                        and not (msg.metadata and msg.metadata.get("tool_calls"))
-                        and bool(
-                            msg.metadata
-                            and msg.metadata.get("stop_reason") in (
-                                "cancelled", TurnOutcome.ABORTED.value,
-                            )
-                        )
-                    )
-                    if msg.role != "system" and not is_cancelled_partial_text:
-                        entry = await asyncio.to_thread(
-                            self.session.add_message,
-                            msg.role,
-                            msg.content,
-                            **(msg.metadata or {}),
-                        )
-                        msg.content = entry.content
-                elif isinstance(event, ContextCompacted):
-                    await asyncio.to_thread(self._ctx_bridge.write_compaction, self._ctx)
-                    self._ctx.pending_compaction = None
-
-                # 分发到订阅者
-                await self._notify(event)
-
+                await self._publish(event)
                 yield event
         finally:
-            self._running = False
             self._current_signal = None
 
     async def run(self, user_input: MessageContent) -> str | None:
-        """追加 user 消息 → 内部消费 prompt_stream 事件流 → 返回最终文本。"""
-        final_text = None
+        """先让事件流的 finally 完成清理，再按终态返回或抛错。"""
+        end = None
         async for event in self.prompt_stream(user_input):
             if isinstance(event, AgentEnd):
-                if event.stop_reason == "cancelled":
-                    return "(cancelled)"
-                if event.stop_reason == "blocked":
-                    return event.final_text or "(blocked)"
-                if event.stop_reason == "error":
-                    raise RuntimeError(event.final_text or "Error during model stream")
-                if event.stop_reason == "max_turns":
-                    raise RuntimeError(f"Agent reached its maximum of {self.max_turns} turns")
-                final_text = event.final_text
-        return final_text
+                end = event
+        if end is None:
+            return None
+        if end.stop_reason == "cancelled":
+            return "(cancelled)"
+        if end.stop_reason == "blocked":
+            return end.final_text or "(blocked)"
+        if end.stop_reason == "error":
+            raise RuntimeError(end.final_text or "Error during model stream")
+        if end.stop_reason == "max_turns":
+            raise RuntimeError(f"Agent reached its maximum of {self.max_turns} turns")
+        return end.final_text
 
     async def invoke_skill(self, name: str, instructions: str = "") -> str | None:
         """显式调用：skill_manager.format_invocation 包装（未知名 ValueError）→
@@ -471,7 +408,6 @@ class Agent:
 
     def reset(self) -> None:
         """清空对话（保留 system）。session 树清空 + 重载 memory 快照并重拼 system，清空干预队列。"""
-        self._aborted = False
         self.message_queue.clear()
         self.session.reset()
         self.ecosystem.reload_snapshots()
@@ -482,9 +418,32 @@ class Agent:
     async def compact(self, instructions: str | None = None) -> None:
         """手动触发压缩：无条件执行一次 compact 结构化摘要（写缓存 + 事件），不动 messages。"""
         await self._ctx.compact(self.messages, instructions=instructions)
-        await self._handle_compaction()
+        info = self._ctx.pending_compaction
+        if info is not None:
+            await self._publish(ContextCompacted.from_info(info))
 
-    # ── 内部实现 ─────────────────────────────────────────────
+    async def _publish(self, event: Event) -> None:
+        """自动和手动压缩共享同一写入顺序，持久化失败时不广播成功事件。"""
+        if isinstance(event, MessageEnd):
+            await self._persist_message(event.message)
+        elif isinstance(event, ContextCompacted):
+            await asyncio.to_thread(self._ctx_bridge.write_compaction, self._ctx)
+            self._ctx.pending_compaction = None
+        await self._notify(event)
+
+    async def _persist_message(self, message: Message) -> None:
+        metadata = message.metadata or {}
+        if message.role == "system":
+            return
+        # 取消的纯文本片段无需保存，含工具调用时仍要保留调用和结果配对。
+        if (
+            message.role == "assistant"
+            and not metadata.get("tool_calls")
+            and metadata.get("stop_reason") in ("cancelled", TurnOutcome.ABORTED.value)
+        ):
+            return
+        entry = await asyncio.to_thread(self.session.add_message, message.role, message.content, **metadata)
+        message.content = entry.content
 
     async def _notify(self, event: Event) -> None:
         """将生命周期事件安全广播给所有旁路订阅者（对标 Tau AgentHarness._notify）。"""
@@ -493,16 +452,3 @@ class Agent:
                 res = sub(event)
                 if inspect.isawaitable(res):
                     await res
-
-    async def _handle_compaction(self) -> None:
-        """prepare/force_compact 触发压缩后：写回 session（桥）+ 事件。"""
-        await asyncio.to_thread(self._ctx_bridge.write_compaction, self._ctx)
-        info = self._ctx.pending_compaction
-        self._ctx.pending_compaction = None
-        if info is not None:
-            ev = ContextCompacted(
-                tokens_before=info.tokens_before,
-                tokens_after=info.tokens_after,
-                summarized_count=info.summarized_count,
-            )
-            await self._notify(ev)

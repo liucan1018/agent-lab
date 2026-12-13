@@ -35,7 +35,7 @@ export function setAuthToken(token: string | null): void {
   }
 }
 
-async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+export async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
     headers: {
@@ -57,10 +57,7 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
-async function consumeSseResponse(
-  res: Response,
-  onEvent: (event: AgentStreamEvent) => void,
-): Promise<void> {
+async function consumeSseResponse(res: Response, onEvent: (event: AgentStreamEvent) => void): Promise<void> {
   if (!res.ok) {
     let detail = `${res.status} ${res.statusText}`;
     try {
@@ -114,103 +111,111 @@ async function consumeSseResponse(
   }
 }
 
-export const apiClient = {
-  getHealth: () => requestJson<HealthResponse>("/health"),
+export function projectClient(projectId?: string) {
+  const scope: Record<string, string> = projectId ? { "X-Project-Id": projectId } : {};
+  const json = <T>(path: string, init?: RequestInit) => requestJson<T>(path, { ...init, headers: scope });
+  return {
+    async getHealth() {
+      const health = await json<HealthResponse>("/health");
+      // Pin the initial project too, even if the backend restarts in another directory.
+      if (!scope["X-Project-Id"] && health.project_id) scope["X-Project-Id"] = health.project_id;
+      return health;
+    },
 
-  listSessions: () => requestJson<SessionSummary[]>("/sessions"),
+    listSessions: () => json<SessionSummary[]>("/sessions"),
 
-  createSession: () => requestJson<SessionMessagesResponse>("/sessions", { method: "POST" }),
+    createSession: () => json<SessionMessagesResponse>("/sessions", { method: "POST" }),
 
-  resetDraftSession: () =>
-    requestJson<SessionMessagesResponse>("/sessions/draft", { method: "POST" }),
+    resetDraftSession: () => json<SessionMessagesResponse>("/sessions/draft", { method: "POST" }),
 
-  getCurrentMessages: () => requestJson<SessionMessagesResponse>("/sessions/current/messages"),
+    getCurrentMessages: () => json<SessionMessagesResponse>("/sessions/current/messages"),
 
-  resumeSession: (sessionId: string) =>
-    requestJson<SessionMessagesResponse>(`/sessions/${encodeURIComponent(sessionId)}/resume`, {
-      method: "POST",
-    }),
+    resumeSession: (sessionId: string) =>
+      json<SessionMessagesResponse>(`/sessions/${encodeURIComponent(sessionId)}/resume`, {
+        method: "POST",
+      }),
 
-  renameSession: (sessionId: string, name: string) =>
-    requestJson<SessionSummary>(`/sessions/${encodeURIComponent(sessionId)}`, {
-      method: "PATCH",
-      body: JSON.stringify({ name }),
-    }),
+    renameSession: (sessionId: string, name: string) =>
+      json<SessionSummary>(`/sessions/${encodeURIComponent(sessionId)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ name }),
+      }),
 
-  deleteSession: (sessionId: string) =>
-    requestJson<SessionMessagesResponse>(`/sessions/${encodeURIComponent(sessionId)}`, {
-      method: "DELETE",
-    }),
+    deleteSession: (sessionId: string) =>
+      json<SessionMessagesResponse>(`/sessions/${encodeURIComponent(sessionId)}`, {
+        method: "DELETE",
+      }),
 
-  listTools: () => requestJson<ToolInfo[]>("/tools"),
+    listTools: () => json<ToolInfo[]>("/tools"),
 
-  updateConfig: (patch: ConfigUpdateRequest) =>
-    requestJson<HealthResponse>("/config", {
-      method: "PATCH",
-      body: JSON.stringify(patch),
-    }),
+    updateConfig: (patch: ConfigUpdateRequest) =>
+      json<HealthResponse>("/config", {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      }),
 
-  abortChat: (sessionId?: string) => {
-    const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
-    return requestJson<{ status: string; running: boolean }>(`/chat/abort${qs}`, {
-      method: "POST",
-    });
-  },
+    abortChat: (sessionId?: string) => {
+      const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+      return json<{ status: string; running: boolean }>(`/chat/abort${qs}`, {
+        method: "POST",
+      });
+    },
 
-  clearChat: () => requestJson<SessionMessagesResponse>("/chat/clear", { method: "POST" }),
+    clearChat: (sid: string) =>
+      json<SessionMessagesResponse>("/chat/clear?session_id=" + encodeURIComponent(sid), { method: "POST" }),
 
-  compactChat: (instructions?: string) =>
-    requestJson<{ status: string }>("/chat/compact", {
-      method: "POST",
-      body: JSON.stringify({ instructions: instructions || null }),
-    }),
+    compactChat: (sid: string, instructions?: string) =>
+      json<{ status: string }>("/chat/compact?session_id=" + encodeURIComponent(sid), {
+        method: "POST",
+        body: JSON.stringify({ instructions: instructions || null }),
+      }),
 
-  submitApproval: (approvalId: string, approved: boolean) =>
-    requestJson<{ status: string }>(`/approvals/${encodeURIComponent(approvalId)}`, {
-      method: "POST",
-      body: JSON.stringify({ approved }),
-    }),
+    submitApproval: (approvalId: string, approved: boolean) =>
+      json<{ status: string }>(`/approvals/${encodeURIComponent(approvalId)}`, {
+        method: "POST",
+        body: JSON.stringify({ approved }),
+      }),
 
-  /**
-   * 发起对话并通过标准 SSE 增量解析后端事件流。
-   */
-  async streamChat(
-    message: string,
-    onEvent: (event: AgentStreamEvent) => void,
-    signal?: AbortSignal,
-    sessionId?: string,
-  ): Promise<void> {
-    const res = await fetch(`${API_BASE}/chat/stream`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "text/event-stream",
-        ...getAuthHeaders(),
-      },
-      body: JSON.stringify(sessionId ? { message, session_id: sessionId } : { message }),
-      signal,
-    });
-    await consumeSseResponse(res, onEvent);
-  },
-
-  /**
-   * 断线重连或切回正在运行的会话时，订阅指定会话的实时 SSE 事件流。
-   */
-  async subscribeSessionEvents(
-    sessionId: string,
-    onEvent: (event: AgentStreamEvent) => void,
-    signal?: AbortSignal,
-    afterSeq = 0,
-  ): Promise<void> {
-    const qs = afterSeq > 0 ? `?after_seq=${afterSeq}` : "";
-    const res = await fetch(
-      `${API_BASE}/sessions/${encodeURIComponent(sessionId)}/events${qs}`,
-      {
-        method: "GET",
-        headers: { Accept: "text/event-stream", ...getAuthHeaders() },
+    /**
+     * 发起对话并通过标准 SSE 增量解析后端事件流。
+     */
+    async streamChat(
+      message: string,
+      onEvent: (event: AgentStreamEvent) => void,
+      signal?: AbortSignal,
+      sessionId?: string,
+      version?: string,
+    ): Promise<void> {
+      const res = await fetch(`${API_BASE}/chat/stream`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+          ...getAuthHeaders(),
+          ...scope,
+        },
+        body: JSON.stringify({ message, session_id: sessionId, draft: !sessionId, model_version: version }),
         signal,
-      },
-    );
-    await consumeSseResponse(res, onEvent);
-  },
-};
+      });
+      await consumeSseResponse(res, onEvent);
+    },
+
+    /**
+     * 断线重连或切回正在运行的会话时，订阅指定会话的实时 SSE 事件流。
+     */
+    async subscribeSessionEvents(
+      sessionId: string,
+      onEvent: (event: AgentStreamEvent) => void,
+      signal?: AbortSignal,
+      afterSeq = 0,
+    ): Promise<void> {
+      const qs = afterSeq > 0 ? `?after_seq=${afterSeq}` : "";
+      const res = await fetch(`${API_BASE}/sessions/${encodeURIComponent(sessionId)}/events${qs}`, {
+        method: "GET",
+        headers: { Accept: "text/event-stream", ...getAuthHeaders(), ...scope },
+        signal,
+      });
+      await consumeSseResponse(res, onEvent);
+    },
+  };
+}

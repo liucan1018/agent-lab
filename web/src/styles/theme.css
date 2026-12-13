@@ -1,87 +1,76 @@
-:root {
-  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
-  --font-mono: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-
-  /* Codex Light Neutral Palette */
-  --bg-app: #ffffff;
-  --bg-sidebar: #f9f9f9;
-  --bg-surface: #ffffff;
-  --bg-subtle: #f4f4f5;
-  --bg-hover: #ebebee;
-  --bg-code: #f7f7f8;
-  --bg-user-bubble: #f4f4f5;
-
-  --text-primary: #0d0d0d;
-  --text-secondary: #4a4a55;
-  --text-muted: #71717a;
-
-  --border: #eaeaea;
-  --border-strong: #d4d4d8;
-
-  /* Codex Monochrome High-Contrast Primary */
-  --accent: #171717;
-  --accent-fg: #ffffff;
-  --accent-soft: #efefef;
-  --accent-hover: #2f2f2f;
-
-  --success: #10a37f;
-  --success-soft: rgba(16, 163, 127, 0.1);
-  --warn: #d97706;
-  --warn-soft: rgba(217, 119, 6, 0.08);
-  --danger: #dc2626;
-  --danger-soft: rgba(220, 38, 38, 0.08);
-
-  --diff-add-bg: rgba(16, 163, 127, 0.12);
-  --diff-add-text: #0f766e;
-  --diff-del-bg: rgba(220, 38, 38, 0.11);
-  --diff-del-text: #b91c1c;
-  --diff-hunk-text: #52525b;
-
+﻿:root {
+  color-scheme: light;
+  --font-sans: "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  --font-mono: "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --bg-app: #fffefa;
+  --bg-sidebar: #f6f5f0;
+  --bg-surface: #fff;
+  --bg-subtle: #f5f4ef;
+  --bg-hover: #ebeae4;
+  --bg-code: #f7f6f2;
+  --bg-user-bubble: #f0efe9;
+  --text-primary: #262520;
+  --text-secondary: #504f48;
+  --text-muted: #817e75;
+  --border: #e8e6df;
+  --border-strong: #dcd9d1;
+  --accent: #ed642e;
+  --accent-fg: #fff;
+  --accent-hover: #d75320;
+  --accent-soft: #ffece0;
+  --success: #278264;
+  --success-soft: #19936819;
+  --warn: #ad650f;
+  --warn-soft: #e69b201a;
+  --danger: #c34036;
+  --danger-soft: #df553110;
+  --diff-add-bg: var(--success-soft);
+  --diff-add-text: var(--success);
+  --diff-del-bg: var(--danger-soft);
+  --diff-del-text: var(--danger);
+  --diff-hunk-text: var(--text-muted);
   --radius-sm: 8px;
   --radius-md: 12px;
-  --radius-lg: 16px;
-  --radius-xl: 22px;
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);
-  --shadow-md: 0 8px 28px rgba(0, 0, 0, 0.06);
-  --shadow-composer: 0 4px 20px rgba(0, 0, 0, 0.05), 0 1px 2px rgba(0, 0, 0, 0.04);
+  --shadow: 0 12px 38px #463a2414, 0 2px 6px #463a240a;
+  --composer-shadow: 0 6px 22px #5240260b, 0 2px 5px #5240260a;
+  --cloud: #eee9df;
+  --sun: #ffd39e;
+  --far: #eeeae0;
+  --near: #dbdfd1;
+  --trees: #a2b6a2;
+  --ground: #d0d6ba;
+  --blades: #78977b;
+  --bird: #aaa696;
 }
 
 :root[data-theme="dark"] {
-  /* Codex Dark Charcoal Palette */
-  --bg-app: #212121;
-  --bg-sidebar: #171717;
-  --bg-surface: #2a2a2a;
-  --bg-subtle: #2f2f2f;
-  --bg-hover: #383838;
-  --bg-code: #181818;
-  --bg-user-bubble: #2f2f2f;
-
-  --text-primary: #ececec;
-  --text-secondary: #b4b4b4;
-  --text-muted: #8e8e93;
-
-  --border: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.16);
-
-  --accent: #f4f4f5;
-  --accent-fg: #111111;
-  --accent-soft: rgba(255, 255, 255, 0.09);
-  --accent-hover: #ffffff;
-
-  --success: #10a37f;
-  --success-soft: rgba(16, 163, 127, 0.16);
-  --warn: #f59e0b;
-  --warn-soft: rgba(245, 158, 11, 0.14);
-  --danger: #ef4444;
-  --danger-soft: rgba(239, 68, 68, 0.15);
-
-  --diff-add-bg: rgba(16, 163, 127, 0.18);
-  --diff-add-text: #6ee7b7;
-  --diff-del-bg: rgba(239, 68, 68, 0.18);
-  --diff-del-text: #fca5a5;
-  --diff-hunk-text: #a1a1aa;
-
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
-  --shadow-md: 0 10px 30px rgba(0, 0, 0, 0.45);
-  --shadow-composer: 0 8px 28px rgba(0, 0, 0, 0.35);
+  color-scheme: dark;
+  --bg-app: #1e1e1d;
+  --bg-sidebar: #191918;
+  --bg-surface: #292927;
+  --bg-subtle: #31312f;
+  --bg-hover: #363633;
+  --bg-code: #242422;
+  --bg-user-bubble: #343431;
+  --text-primary: #f4f2ec;
+  --text-secondary: #d2cfc6;
+  --text-muted: #a9a69e;
+  --border: #373735;
+  --border-strong: #494945;
+  --accent: #f57742;
+  --accent-hover: #ff8754;
+  --accent-soft: #533526;
+  --success: #72cea9;
+  --warn: #eab765;
+  --danger: #ff8b7c;
+  --shadow: 0 12px 40px #0005;
+  --composer-shadow: 0 6px 24px #0002;
+  --cloud: #393939;
+  --sun: #ffc77d;
+  --far: #43403e;
+  --near: #485151;
+  --trees: #65867f;
+  --ground: #646f59;
+  --blades: #9db288;
+  --bird: #a7a097;
 }

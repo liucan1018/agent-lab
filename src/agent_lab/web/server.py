@@ -1,7 +1,5 @@
 """FastAPI + Uvicorn Web 服务入口：提供 REST API、SSE 事件流与前端静态产物托管。"""
 
-from __future__ import annotations
-
 import argparse
 import os
 import secrets
@@ -15,6 +13,8 @@ from core.loop import DEFAULT_MAX_TURNS
 from llm.providers.registry import PROVIDER_REGISTRY
 
 from ..app import CodingAssistantConfig
+from .models import ModelForm
+from .projects import Pin, ProjectPath, Projects
 from .schemas import (
     ApprovalDecisionRequest,
     ChatRequest,
@@ -42,12 +42,15 @@ def create_app(
     *,
     config: CodingAssistantConfig | None = None,
     static_dir: Path | None = None,
+    allowed_roots: Sequence[Path] = (),
+    data_dir: Path | None = None,
     cors_origins: Sequence[str] = ("http://localhost:5173", "http://127.0.0.1:5173"),
     auth_token: str | None = None,
 ) -> Any:
     """构建 FastAPI 应用实例，支持注入自定义 WebAgentService 以便测试或扩展。"""
     try:
-        from fastapi import FastAPI, Header, HTTPException, Request
+        from fastapi import Depends, FastAPI, Header, HTTPException, Request
+        from fastapi.exceptions import RequestValidationError
         from fastapi.middleware.cors import CORSMiddleware
         from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
         from fastapi.staticfiles import StaticFiles
@@ -56,8 +59,10 @@ def create_app(
             "Web server dependencies are missing. Run `uv sync` to install `fastapi` and `uvicorn`."
         ) from exc
 
-    svc = service if service is not None else WebAgentService(config or CodingAssistantConfig())
-    owns_service = service is None
+    cfg = service.assistant.config if service else config or CodingAssistantConfig(approval="ask")
+    projects = Projects(cfg, list(allowed_roots), data_dir, service)
+    models = projects.models
+    svc = projects.services[projects.default]
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -65,12 +70,15 @@ def create_app(
         try:
             yield
         finally:
-            if owns_service:
-                await svc.aclose()
+            for mid in list(models.probes):
+                models.cancel(mid)
+            for item in projects.services.values():
+                if item is not service:
+                    await item.aclose()
 
     app = FastAPI(
         title="Agent Lab Web API",
-        version="0.1.0",
+        version="0.2.0",
         lifespan=lifespan,
     )
     app.state.service = svc
@@ -117,31 +125,112 @@ def create_app(
                         )
         return await call_next(request)
 
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request: Request, exc: RequestValidationError) -> JSONResponse:
+        # 默认 422 会原样包含出错的输入，模型表单可能有凭据。
+        return JSONResponse(status_code=422, content={"detail": "参数无效，请检查必填字段和格式"})
+
+    @app.exception_handler(OSError)
+    async def storage_error(request: Request, exc: OSError) -> JSONResponse:
+        return JSONResponse(status_code=503, content={"detail": "请检查本地目录、权限和空间"})
+
+    async def project_service(project_id: str | None = Header(None, alias="X-Project-Id")) -> WebAgentService:
+        return projects.resolve(project_id)
+
+    scoped_service = Depends(project_service)
+
+    @app.get("/api/projects")
+    async def get_projects() -> dict[str, Any]:
+        return projects.catalog()
+
+    @app.post("/api/projects/inspect")
+    async def inspect_project(body: ProjectPath) -> dict[str, Any]:
+        return projects.inspect(body.path)
+
+    @app.post("/api/projects/open")
+    async def open_project(body: ProjectPath) -> dict[str, Any]:
+        return await projects.open(body)
+
+    @app.patch("/api/projects/{pid}")
+    async def pin_project(pid: str, body: Pin) -> dict[str, Any]:
+        projects.pin(pid, body.pinned)
+        return projects.catalog()
+
+    @app.delete("/api/projects/{pid}")
+    async def remove_project(pid: str) -> dict[str, Any]:
+        await projects.remove(pid)
+        return projects.catalog()
+
+    @app.get("/api/models")
+    async def get_models() -> dict[str, Any]:
+        return models.catalog()
+
+    @app.post("/api/models")
+    async def save_model(body: ModelForm) -> dict[str, Any]:
+        if auth_token and body.api_key and body.api_key.get_secret_value().strip() == auth_token:
+            raise HTTPException(422, "Web 服务访问令牌不能用作模型密钥")
+        models.save(body)
+        return models.catalog()
+
+    @app.post("/api/models/{mid}/select")
+    async def select_model(mid: str, version: str) -> dict[str, Any]:
+        models.get(mid, version)
+        models.commit(models.profiles, mid)
+        return models.catalog()
+
+    @app.delete("/api/models/{mid}")
+    async def delete_model(mid: str, version: str) -> dict[str, Any]:
+        models.delete(mid, version)
+        return models.catalog()
+
+    @app.post("/api/models/{mid}/test")
+    async def test_model(mid: str, version: str) -> dict[str, Any]:
+        await models.test(models.get(mid, version))
+        return models.catalog()
+
+    @app.delete("/api/models/{mid}/test")
+    async def cancel_test(mid: str, version: str) -> dict[str, Any]:
+        models.get(mid, version)
+        models.cancel(mid)
+        return models.catalog()
+
+    def require_storage(svc: WebAgentService) -> None:
+        if not svc.session_writable:
+            raise HTTPException(403, "会话目录不可写，仅支持浏览历史记录")
+
+    def require_model(svc: WebAgentService, version: str | None = None) -> None:
+        require_storage(svc)
+        if svc.models and not (models.current and models.current.key):
+            raise HTTPException(409, "尚未配置模型，请先设置密钥")
+        if version and (not models.current or models.current.version != version):
+            raise HTTPException(409, "模型已切换，请刷新并确认后再发送")
+
     @app.get("/api/health", response_model=HealthResponse)
-    async def get_health() -> HealthResponse:
+    async def get_health(svc: WebAgentService = scoped_service) -> HealthResponse:
         return svc.health()
 
     @app.get("/api/sessions", response_model=list[SessionSummary])
-    async def get_sessions() -> list[SessionSummary]:
+    async def get_sessions(svc: WebAgentService = scoped_service) -> list[SessionSummary]:
         return svc.list_sessions()
 
     @app.post("/api/sessions", response_model=SessionMessagesResponse)
-    async def create_session() -> SessionMessagesResponse:
+    async def create_session(svc: WebAgentService = scoped_service) -> SessionMessagesResponse:
         try:
+            require_storage(svc)
             return await svc.new_session()
         except RunInProgressError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/sessions/draft", response_model=SessionMessagesResponse)
-    async def start_draft_session() -> SessionMessagesResponse:
+    async def start_draft_session(svc: WebAgentService = scoped_service) -> SessionMessagesResponse:
         return svc.start_draft_session()
 
     @app.get("/api/sessions/current/messages", response_model=SessionMessagesResponse)
-    async def get_current_messages() -> SessionMessagesResponse:
+    async def get_current_messages(svc: WebAgentService = scoped_service) -> SessionMessagesResponse:
         return svc.get_current_messages()
 
     @app.get("/api/sessions/{session_id}/messages", response_model=SessionMessagesResponse)
-    async def get_session_messages(session_id: str) -> SessionMessagesResponse:
+    async def get_session_messages(session_id: str, svc: WebAgentService = scoped_service) -> SessionMessagesResponse:
         try:
             return svc.get_session_messages(session_id)
         except ValueError as exc:
@@ -152,6 +241,7 @@ def create_app(
         session_id: str,
         after_seq: int = 0,
         last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+        svc: WebAgentService = scoped_service,
     ) -> StreamingResponse:
         effective_after = after_seq
         if last_event_id is not None:
@@ -180,7 +270,7 @@ def create_app(
         )
 
     @app.post("/api/sessions/{session_id}/resume", response_model=SessionMessagesResponse)
-    async def resume_session(session_id: str) -> SessionMessagesResponse:
+    async def resume_session(session_id: str, svc: WebAgentService = scoped_service) -> SessionMessagesResponse:
         try:
             return await svc.resume_session(session_id)
         except RunInProgressError as exc:
@@ -189,8 +279,11 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.patch("/api/sessions/{session_id}", response_model=SessionSummary)
-    async def rename_session(session_id: str, body: SessionRenameRequest) -> SessionSummary:
+    async def rename_session(
+        session_id: str, body: SessionRenameRequest, svc: WebAgentService = scoped_service
+    ) -> SessionSummary:
         try:
+            require_storage(svc)
             return await svc.rename_session(session_id, body.name)
         except RunInProgressError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -198,8 +291,9 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.delete("/api/sessions/{session_id}", response_model=SessionMessagesResponse)
-    async def delete_session(session_id: str) -> SessionMessagesResponse:
+    async def delete_session(session_id: str, svc: WebAgentService = scoped_service) -> SessionMessagesResponse:
         try:
+            require_storage(svc)
             return await svc.delete_session(session_id)
         except RunInProgressError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -207,11 +301,11 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/api/tools", response_model=list[ToolInfo])
-    async def get_tools() -> list[ToolInfo]:
+    async def get_tools(svc: WebAgentService = scoped_service) -> list[ToolInfo]:
         return svc.list_tools()
 
     @app.patch("/api/config", response_model=HealthResponse)
-    async def patch_config(body: ConfigUpdateRequest) -> HealthResponse:
+    async def patch_config(body: ConfigUpdateRequest, svc: WebAgentService = scoped_service) -> HealthResponse:
         try:
             return await svc.update_config(body)
         except RunInProgressError as exc:
@@ -220,16 +314,17 @@ def create_app(
             raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     @app.post("/api/chat/stream")
-    async def stream_chat(body: ChatRequest) -> StreamingResponse:
-        target_sid = body.session_id or svc.active_session_id
-        if target_sid and svc.is_session_running(target_sid):
-            raise HTTPException(
-                status_code=409,
-                detail=f"An agent turn is already in progress for session '{target_sid}'.",
-            )
+    async def stream_chat(body: ChatRequest, svc: WebAgentService = scoped_service) -> StreamingResponse:
+        require_model(svc, body.model_version)
+        try:
+            rt = await svc.start_chat(body.message, session_id=body.session_id, draft=body.draft)
+        except RunInProgressError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(404, "未找到当前项目的会话") from exc
 
         async def _event_stream() -> AsyncIterator[str]:
-            async for payload in svc.stream_chat(body.message, session_id=body.session_id):
+            async for payload in svc.subscribe_session(rt.session_id):
                 yield format_sse(payload)
 
         return StreamingResponse(
@@ -243,12 +338,15 @@ def create_app(
         )
 
     @app.post("/api/chat/abort")
-    async def abort_chat(session_id: str | None = None) -> dict[str, Any]:
+    async def abort_chat(session_id: str | None = None, svc: WebAgentService = scoped_service) -> dict[str, Any]:
         return svc.abort(session_id)
 
     @app.post("/api/chat/clear", response_model=SessionMessagesResponse)
-    async def clear_chat(session_id: str | None = None) -> SessionMessagesResponse:
+    async def clear_chat(
+        session_id: str | None = None, svc: WebAgentService = scoped_service
+    ) -> SessionMessagesResponse:
         try:
+            require_storage(svc)
             return svc.clear_session(session_id)
         except RunInProgressError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -257,10 +355,10 @@ def create_app(
 
     @app.post("/api/chat/compact")
     async def compact_chat(
-        body: CompactRequest | None = None,
-        session_id: str | None = None,
+        body: CompactRequest | None = None, session_id: str | None = None, svc: WebAgentService = scoped_service
     ) -> dict[str, str]:
         try:
+            require_model(svc)
             return await svc.compact_session(
                 body.instructions if body else None,
                 session_id=session_id,
@@ -271,11 +369,15 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/api/approvals", response_model=list[PendingApprovalInfo])
-    async def list_approvals(session_id: str | None = None) -> list[PendingApprovalInfo]:
+    async def list_approvals(
+        session_id: str | None = None, svc: WebAgentService = scoped_service
+    ) -> list[PendingApprovalInfo]:
         return svc.list_pending_approvals(session_id)
 
     @app.post("/api/approvals/{approval_id}")
-    async def submit_approval(approval_id: str, body: ApprovalDecisionRequest) -> dict[str, Any]:
+    async def submit_approval(
+        approval_id: str, body: ApprovalDecisionRequest, svc: WebAgentService = scoped_service
+    ) -> dict[str, Any]:
         ok = svc.resolve_approval(approval_id, body.approved)
         if not ok:
             raise HTTPException(status_code=404, detail=f"Pending approval not found: {approval_id}")
@@ -300,11 +402,7 @@ def create_app(
                         candidate = (static_root / full_path).resolve()
                     except OSError:
                         candidate = None
-                    if (
-                        candidate is not None
-                        and candidate.is_relative_to(static_root)
-                        and candidate.is_file()
-                    ):
+                    if candidate is not None and candidate.is_relative_to(static_root) and candidate.is_file():
                         return FileResponse(candidate)
                 return FileResponse(index_html)
 
@@ -318,6 +416,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
     parser.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000).")
+    parser.add_argument(
+        "--allow-root", type=Path, action="append", default=[], help="Additional project root (repeatable)."
+    )
     parser.add_argument("-w", "--workspace", type=Path, default=Path("."), help="Workspace directory root.")
     parser.add_argument(
         "--provider",
@@ -331,8 +432,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--approval",
         choices=("auto", "safe", "ask"),
-        default="safe",
-        help="Tool approval policy (default: safe).",
+        default="ask",
+        help="Tool approval policy (default: ask).",
     )
     parser.add_argument("--no-shell", action="store_true", help="Disable the bash tool.")
     parser.add_argument("--max-turns", type=int, default=DEFAULT_MAX_TURNS, help="Maximum turns per request.")
@@ -355,8 +456,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.host not in ("127.0.0.1", "localhost", "::1") and not args.auth_token:
         sys.stderr.write(
-            f"Error: refusing to bind non-loopback host '{args.host}' without --auth-token "
-            "(or AGENT_LAB_WEB_TOKEN).\n"
+            f"Error: refusing to bind non-loopback host '{args.host}' without --auth-token (or AGENT_LAB_WEB_TOKEN).\n"
         )
         return 2
 
@@ -371,7 +471,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         session_id=args.resume,
     )
     try:
-        app = create_app(config=config, auth_token=args.auth_token)
+        app = create_app(config=config, auth_token=args.auth_token, allowed_roots=args.allow_root)
     except (ValueError, RuntimeError, OSError) as exc:
         sys.stderr.write(f"Error: {exc}\n")
         return 2

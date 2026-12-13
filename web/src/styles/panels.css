@@ -1,0 +1,48 @@
+﻿dialog {
+  color: var(--text-primary);
+  border: 0;
+  background: var(--bg-surface);
+  box-shadow: var(--shadow);
+  padding: 0;
+}
+dialog::backdrop { background: #19181450; backdrop-filter: blur(3px); }
+dialog.drawer { width: min(300px, 88vw); max-height: none; height: 100dvh; margin: 0; }
+dialog.modal { width: min(534px, 92vw); max-width: none; border-radius: 20px; }
+.modal-inner { display: flex; flex-direction: column; max-height: 83dvh; }
+.modal-inner header { display: flex; align-items: center; justify-content: space-between; padding: 16px 18px 16px 24px; border-bottom: 1px solid var(--border); }
+.modal-inner h2 { font-size: 18px; font-weight: 600; }
+.modal-body { overflow: auto; padding: 15px 23px 23px; }
+.tool-detail { border-bottom: 1px solid var(--border); padding: 12px 0; }
+.tool-detail summary { display: flex; align-items: center; gap: 10px; cursor: pointer; }
+.tool-detail svg.lucide:last-child { margin-left: auto; width: 15px; }
+.tool-detail[open] svg:last-child { transform: rotate(90deg); }
+.tool-detail p { font-size: 13px; margin: 12px 0; overflow-wrap: anywhere; }
+.tool-detail pre.tool-pre { background: var(--bg-code); padding: 12px; border-radius: 8px; max-height: 230px; }
+.setting, .token-row, .search-field { display: flex; align-items: center; gap: 12px; }
+.setting { justify-content: space-between; min-height: 48px; }
+.setting > span { flex: none; }
+.setting code { font-size: 12px; overflow-wrap: anywhere; text-align: right; color: var(--text-secondary); }
+.setting input[type="number"] { width: 90px; }
+.setting input[type="checkbox"] { accent-color: var(--accent); width: 17px; height: 17px; }
+.settings form { margin-top: 10px; border-top: 1px solid var(--border); padding-top: 20px; }
+.settings p { font-size: 12px; margin: 5px 0 12px; color: var(--text-muted); }
+.settings p.danger { color: var(--danger); }
+.field, .setting select, .search-field {
+  background: var(--bg-surface); border: 1px solid var(--border-strong);
+  border-radius: 8px; padding: 7px 10px; font-size: 13px;
+}
+.search-field { margin-bottom: 16px; padding: 9px 12px; }
+.search-field:focus-within { border-color: var(--accent); }
+.search-field input { background: none; border: none; outline: none; font-size: 14px; }
+.token-row input, .search-field input { flex: 1; min-width: 0; }
+.prompt-library button { padding: 12px; display: flex; width: 100%; text-align: left; gap: 12px; border-radius: 12px; }
+.prompt-library button:hover { background: var(--bg-subtle); }
+.prompt-library span { flex: 1; font-weight: 600; }
+.prompt-library small { display: block; color: var(--text-muted); font-weight: 400; margin-top: 5px; font-size: 13px; }
+.prompt-library svg.lucide { margin-top: 2px; }
+.prompt-library svg:last-child { color: var(--text-muted); width: 15px; }
+@media (max-width: 500px) {
+  .modal-body { padding: 12px 15px 16px; }
+  .modal-inner header { padding: 10px 15px; }
+  .token-row { gap: 6px; }
+}

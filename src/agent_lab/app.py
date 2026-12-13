@@ -48,6 +48,7 @@ class CodingAssistantConfig:
     session_id: str | None = None
     extension_dirs: tuple[Path, ...] = ()
     extra_instructions: str | None = None
+    read_only: bool = False
 
 
 def build_llm_from_config(
@@ -128,7 +129,10 @@ class CodingAssistant:
         """基于当前产品配置为指定 Session 构建独立的 Agent 运行时实例。"""
         effective_confirm_fn = self._confirm_fn if confirm_fn is None else confirm_fn
         tools = create_coding_tools(self.workspace, enable_shell=self.config.enable_shell)
-        tools.extend(self._extra_tools)
+        if self.config.read_only:
+            tools = [t for t in tools if t.name in {"ls", "find", "grep", "read_file"}]
+        else:
+            tools.extend(self._extra_tools)
         system_prompt = build_coding_system_prompt(
             self.workspace,
             tools,
@@ -139,11 +143,11 @@ class CodingAssistant:
             hooks.append(
                 (ToolCallHook, make_approval_hook(self.config.approval, effective_confirm_fn))
             )
-        ecosystem = (
-            self._ecosystem
-            if self._ecosystem is not None
-            else AgentEcosystem.from_workspace(self.workspace)
-        )
+        ecosystem = self._ecosystem
+        if self.config.read_only:
+            ecosystem = AgentEcosystem.empty()
+        elif ecosystem is None:
+            ecosystem = AgentEcosystem.from_workspace(self.workspace)
         return Agent(
             llm=self.llm,
             tools=tools,
@@ -152,7 +156,7 @@ class CodingAssistant:
                 system_prompt=system_prompt,
                 context_budget=self.config.context_budget,
                 model=self.config.model,
-                extension_dirs=self.config.extension_dirs or None,
+                extension_dirs=None if self.config.read_only else self.config.extension_dirs or None,
                 hooks=hooks,
                 max_turns=self.config.max_turns,
                 ecosystem=ecosystem,

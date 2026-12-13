@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from llm import Message, StreamChunk  # pyright: ignore[reportMissingImports]
+from llm import Message, StreamChunk
+
+if TYPE_CHECKING:
+    from core.context import CompactionInfo
 
 __all__ = [
     "Event",
@@ -143,6 +146,14 @@ class ContextCompacted(Event):
     tokens_before: int
     tokens_after: int
     summarized_count: int
+
+    @classmethod
+    def from_info(cls, info: CompactionInfo) -> ContextCompacted:
+        return cls(
+            tokens_before=info.tokens_before,
+            tokens_after=info.tokens_after,
+            summarized_count=info.summarized_count,
+        )
 
 
 @dataclass(frozen=True)

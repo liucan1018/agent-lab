@@ -1,15 +1,46 @@
 import asyncio
 from types import SimpleNamespace
 
+from eval.experiment import run_episode
+from eval.metrics import EventMetrics, TaskMetrics
+from eval.policies import RollingSummaryContext
+from eval.report import summarize
+from eval.tau import ReplayModel, ReplayTrace, ReplayUser, RetailEpisode
+
 from core.context import ContextManager
 from core.events import ToolExecutionEnd, TurnEnd
 from core.session import SessionStore
 from core.tools import Tool
-from eval.experiment import run_episode
-from eval.metrics import EventMetrics, TaskMetrics
-from eval.report import summarize
-from eval.tau import RetailEpisode, ReplayModel, ReplayTrace, ReplayUser
 from llm.models import Message, Response, ToolCall
+from tests.core.fakes import FakeLLM, response
+
+
+def test_rolling_compacts_on_schema_cost_then_only_when_tail_moves(tmp_path):
+    llm = FakeLLM([response("initial"), response("updated")])
+    ctx = RollingSummaryContext(
+        llm=llm, budget=1000, keep_recent_tokens=1, tool_schema_tokens=800,
+        results_dir=tmp_path, tool_output_max_chars=1,
+    )
+    history = [
+        Message(role="user", content="question"),
+        Message(role="assistant", content="", metadata={"tool_calls": [{"id": "a", "name": "lookup"}]}),
+        Message(role="tool", content="answer", metadata={"tool_call_id": "a"}),
+    ]
+    first = asyncio.run(ctx.prepare(history))
+    assert first[-2:] == history[-2:]
+    assert not list(tmp_path.iterdir())
+    ctx.tool_schema_tokens = 0
+    ctx.record_usage({"prompt_tokens": 12345})
+    assert asyncio.run(ctx.prepare(history)) == first
+    assert ctx.pending_compaction is None
+
+    history.append(Message(role="user", content="next"))
+    asyncio.run(ctx.prepare(history))
+    assert ctx.pending_compaction.summarized_count == 2
+    assert len(llm.calls) == 2
+    prompt = llm.calls[-1]["messages"][-1].content
+    assert "initial" in prompt and "tool: answer" in prompt
+    assert "user: question" not in prompt
 
 
 def test_tool_errors_use_schema_and_disjoint_categories():

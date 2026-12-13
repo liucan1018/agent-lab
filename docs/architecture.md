@@ -4,11 +4,15 @@
 
 ## 1. 整体分层架构
 
-Agent Lab 由三个解耦的核心包组成，上层仅依赖下层稳定抽象，不反向耦合：
+Web v0.2 由 `Projects` 校验服务端授权范围与目录身份，每个项目独立装配 `WebAgentService`。工作台取得完整目标快照后切换视图，旧 SSE 连接仅退订。项目内继续通过会话 ID 定位运行态，审批在对应项目内解析。
+
+`WebModels` 将模型元数据与最近项目分别存放在 `~/.agent-lab/web/<启动项目ID>/models.json` 和 `projects.json`。环境变量与临时密钥不会写入文件，Windows 可选 DPAPI 密文。模型连接按需建立，聊天和摘要启动时固定配置，任务上下文在多轮推理期间保持同一客户端。历史只记录模型名。测试连接有独立的最小请求，不读取会话。
+
+Agent Lab 的应用层和评测框架共用 Agent 运行时。下图展示各层的调用关系。
 
 ```mermaid
 flowchart TD
-    App["应用层 (core.main / eval / 自定义应用)"] --> Agent["core.agent.Agent"]
+    App["应用层 (CLI / Web / core.main / eval / 自定义应用)"] --> Agent["core.agent.Agent"]
 
     subgraph Core["core 运行时层"]
         Agent --> Hooks["HookRegistry (5 大拦截点)"]
@@ -19,7 +23,8 @@ flowchart TD
         Loop --> Ctx["ContextManager & tool_history (非破坏性压缩与修复)"]
         Loop --> Reg["ToolRegistry & Tool (@tool / 并发与串行调度)"]
         Agent --> Sess["core.session.Session (JSONL 分支树 + 乐观锁 + Assets)"]
-        Ctx -.-> Bridge["ContextSessionBridge"]
+        Agent --> Bridge["ContextSessionBridge"]
+        Bridge -.-> Ctx
         Bridge -.-> Sess
     end
 
@@ -73,14 +78,17 @@ sequenceDiagram
         Loop-->>App: TurnStart(iteration)
         Loop->>Ctx: prepare(messages) -> 请求视图
         opt 触发压缩
-            Loop-->>App: ContextCompacted
+            Loop-->>Agent: ContextCompacted
             Agent->>Sess: ContextSessionBridge.write_compaction()
+            Agent-->>App: ContextCompacted
         end
         Loop->>Hooks: BeforeModelCallHook (可替换视图或阻断)
         Loop->>LLM: astream_events(view, tools, signal)
         LLM-->>Loop: StreamStart / Delta / ToolCallDone / StreamDone
-        Loop-->>App: MessageStart / MessageUpdate* / MessageEnd (assistant)
-        Agent->>Sess: add_message(assistant) 原子落盘
+        Loop-->>App: MessageStart / MessageUpdate* (assistant)
+        Loop-->>Agent: MessageEnd (assistant)
+        Agent->>Sess: add_message(assistant) 保存完整消息
+        Agent-->>App: MessageEnd (assistant)
         Loop->>Ctx: record_usage(usage)
 
         alt metadata.stop_reason == "tool_calls"
@@ -89,8 +97,10 @@ sequenceDiagram
             Loop->>Tools: execute_batch(calls, signal, on_update)
             Tools-->>App: ToolExecutionUpdate*
             Loop->>Hooks: ToolResultHook (改写结果/错误态/terminate)
-            Loop-->>App: ToolExecutionEnd, MessageStart/End (tool)
-            Agent->>Sess: add_message(tool) 原子落盘
+            Loop-->>App: ToolExecutionEnd, MessageStart (tool)
+            Loop-->>Agent: MessageEnd (tool)
+            Agent->>Sess: add_message(tool)
+            Agent-->>App: MessageEnd (tool)
         end
         Loop-->>App: TurnEnd
     end
@@ -104,7 +114,7 @@ sequenceDiagram
 
 ## 3. 主循环、重试与截断保护
 
-`core/loop.py` 采用**双层循环**结构：
+`core/loop/runner.py` 采用**双层循环**结构：
 
 1. **内层循环（微观 ReAct + Steer）**：只要上一轮触发了有效工具调用（`has_more_tools`）或存在待注入的 `pending_messages`（来自初始输入、工具执行后的 `steer()` 插话或截断续写提示），就继续下一模型轮次，直到达到 `max_turns`（默认 `32`）、命中终止信号或某工具返回 `terminate=True`。
 2. **外层循环（宏观 Follow-up）**：内层循环自然结束后，若尚未达到 `max_turns` 且 `MessageQueue` 中有通过 `follow_up()` 排队的后续任务（例如 `BackgroundRunner` 投递的 `<task_notification>`），则按 `followup_mode`（`"one-at-a-time"` 或 `"all"`）取出并重启内层循环。
@@ -151,14 +161,23 @@ sequenceDiagram
 
 ## 5. 非破坏性上下文压缩管线
 
-`ContextManager`（`core/context.py`）只对发往模型的**请求视图**进行裁剪与摘要，**绝不修改** `Agent.messages` 或 `Session` 中的完整分支历史：
+`core.context` 对外提供 `ContextManager`。`prepare(messages)` 返回新的请求列表，压缩不改写 `Agent.messages` 或会话中的原始消息。默认策略按以下顺序构造视图。
 
-1. **Usage 锚定估算**：每轮流结束时通过 `record_usage(usage)` 记录真实 `prompt_tokens`（缓存命中属于子集，不重复叠加），反推并钳位 `tokens / chars` 比例至 `[0.1, 2.5]`；未收到真实用量时回退为 `chars // 4`（图片按每张 `4800` 等效字符估算）。
-2. **摘要缓存复用（Append-Only）**：若已有历史摘要缓存，先以 `retained_tail[-1]` 反向锚定边界，拼装 `system + 摘要消息 + retained_tail + 新增消息`，保持前置历史前缀稳定以提升 Provider Prompt Cache 命中率。
-3. **80% 阈值门控**（`budget_threshold = (budget * 4) // 5`，默认 `budget = 100_000`）：
-   - **免费层（大工具输出落盘）**：超阈值时，先把超过 `tool_output_max_chars`（默认 `20_000` 字符）的纯文本 `tool` 输出按 SHA-256 原子落盘至 `<session_dir>/tool-results/<session_filename>/<sha256>.txt`，视图中替换为 `<persisted-output>` 路径提示与前 `2000` 字符预览。
-   - **摘要层（块边界对齐）**：仍超阈值时，从尾部向前保留 `keep_recent_tokens`（默认 `min(20_000, max(1_000, budget // 4))`），对齐到完整 `assistant(tool_calls) + tool*` 组边界后，调用 `llm.achat(..., tools=[])` 生成结构化摘要（保留 `<summary>`、剥离 `<analysis>`，并继承 `<read-files>` / `<modified-files>` 足迹）。
-4. **缓存持久化**：发射 `ContextCompacted` 后，`ContextSessionBridge` 将摘要与边界写入 `Session` 的 `CompactionEntry`，供会话重载时恢复。
+| 步骤 | 模块 | 规则 |
+| --- | --- | --- |
+| 恢复前缀 | [cache.py](../src/core/context/cache.py) | 拼接当前 system 消息、旧摘要、保留尾部和新增消息。先在 `covered_count` 处匹配完整尾部，偏移时选择最近的完整匹配。工具预览无法与原文逐字匹配时沿用记录的边界 |
+| 估算用量 | [budget.py](../src/core/context/budget.py) | 默认按序列化字符数除以 4 估算，忽略图片 Base64，每张图另计 4,800 字符。用上轮 `prompt_tokens` 校准后，比例限制在每字符 0.1 至 2.5 个 token。缓存命中量已含在 `prompt_tokens` 中 |
+| 缩短工具输出 | [storage.py](../src/core/context/storage.py) | 估算超过预算的 80% 时，将超过 20,000 字符的纯文本工具结果按 SHA-256 写入 `<session_dir>/tool-results/<session_filename>/`。视图保留路径和前 2,000 字符。写入失败时保留原文 |
+| 选择切点 | [manager.py](../src/core/context/manager.py) 和 `budget.py` | 仍超阈值时，从完整历史末尾向前保留近期消息。默认窗口为 `min(20_000, max(1_000, budget // 4))`。切点回退到完整工具调用组的开头，只有边界前进时才生成增量摘要 |
+| 生成摘要 | [summary.py](../src/core/context/summary.py) | 用 `llm.achat(..., tools=[])` 处理上次摘要和本次移出的消息。图片用 `[image]` 代替。剥离 `<analysis>` 后提取摘要正文，再补充读写文件清单 |
+
+例如，第一次压缩保留了最近两条消息。下次压缩若只移出其中一条，摘要模型会收到上次的摘要和这一条消息。其余消息继续保留在请求尾部。未找到合法切点、摘要调用异常或正文为空时，自动压缩沿用当前视图。预算是触发阈值，无法保证每次都能压到阈值以下。
+
+### 手动压缩和持久化
+
+`Agent.compact(instructions)` 不检查预算，直接从完整历史重新生成摘要。找不到合适切点时会摘要全部非 system 消息。没有可摘要的消息或生成失败时保留旧缓存，不产生新的压缩事件。
+
+自动和手动压缩都由 `Agent._publish()` 调用 `ContextSessionBridge.write_compaction()`。写入成功后，Agent 清除 `pending_compaction`，再通知订阅者。恢复会话时从当前叶子向根查找最近的缓存。同一节点有多份摘要时使用最后追加的一份。
 
 ---
 

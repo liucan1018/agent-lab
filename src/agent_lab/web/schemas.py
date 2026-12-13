@@ -40,9 +40,15 @@ class PendingApprovalInfo(BaseModel):
 class HealthResponse(BaseModel):
     status: Literal["ok"] = "ok"
     workspace: str
+    project_id: str = ""
+    writable: bool = True
+    session_writable: bool = True
+    model_configured: bool = True
+    profile: dict[str, Any] | None = None
     provider: str
     model: str
     approval: ApprovalPolicyLiteral
+    min_approval: ApprovalPolicyLiteral = "safe"
     enable_shell: bool
     max_turns: int
     session_id: str | None = None
@@ -89,6 +95,7 @@ class TimelineMessage(BaseModel):
     content: str = ""
     reasoning: str = ""
     tool_calls: list[TimelineToolCall] = Field(default_factory=list)
+    model: str | None = None
     stop_reason: str | None = None
     timestamp: float | None = None
 
@@ -101,6 +108,8 @@ class SessionMessagesResponse(BaseModel):
 
 class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1)
+    draft: bool = False
+    model_version: str | None = None
     session_id: str | None = None
 
 
@@ -189,6 +198,7 @@ def messages_to_timeline(messages: list[Message]) -> list[TimelineMessage]:
             content=extract_text_content(msg.content),
             reasoning=str(meta.get("reasoning_content") or ""),
             tool_calls=calls,
+            model=meta.get("model"),
             stop_reason=str(meta["stop_reason"]) if meta.get("stop_reason") else None,
         )
         timeline.append(item)
@@ -262,6 +272,7 @@ def serialize_agent_event(event: Event) -> dict[str, Any] | None:
                 "role": event.message.role,
                 "content": extract_text_content(event.message.content),
                 "reasoning": str(meta.get("reasoning_content") or ""),
+                "model": meta.get("model"),
                 "stop_reason": meta.get("stop_reason"),
             },
         }

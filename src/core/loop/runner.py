@@ -143,17 +143,9 @@ async def run_agent_loop(
             )
             view = clean_provider_context(view)
 
-            comp_info = (
-                getattr(context_manager, "pending_compaction", None)
-                if context_manager is not None
-                else None
-            )
+            comp_info = getattr(context_manager, "pending_compaction", None)
             if comp_info is not None:
-                yield ContextCompacted(
-                    tokens_before=comp_info.tokens_before,
-                    tokens_after=comp_info.tokens_after,
-                    summarized_count=comp_info.summarized_count,
-                )
+                yield ContextCompacted.from_info(comp_info)
 
             if before_model_call is not None:
                 try:

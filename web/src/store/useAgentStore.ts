@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { apiClient } from "../api/client";
+import { projectClient } from "../api/client";
+import type { ModelProfile, Snapshot } from "../types/workbench";
 import type {
   AgentStreamEvent,
   ConfigUpdateRequest,
@@ -25,9 +26,11 @@ export interface AgentStore {
   notices: StatusNotice[];
   isStreaming: boolean;
   isLoading: boolean;
+  viewVersion: number;
   connectionError: string | null;
+  setProfile: (profile: ModelProfile | null) => void;
   refreshAll: () => Promise<void>;
-  sendMessage: (text: string) => Promise<void>;
+  sendMessage: (text: string, rejected: () => void) => Promise<void>;
   abort: () => Promise<void>;
   createSession: () => Promise<void>;
   resumeSession: (sessionId: string) => Promise<void>;
@@ -44,20 +47,26 @@ function makeId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-export function useAgentStore(): AgentStore {
-  const [health, setHealth] = useState<HealthResponse | null>(null);
-  const [sessions, setSessions] = useState<SessionSummary[]>([]);
-  const [tools, setTools] = useState<ToolInfo[]>([]);
-  const [messages, setMessages] = useState<TimelineMessage[]>([]);
-  const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
+export function useAgentStore(initial?: Snapshot): AgentStore {
+  // A project switch remounts this hook. Old callbacks keep the original HTTP scope.
+  const [apiClient] = useState(() => projectClient(initial?.health.project_id));
+  const [health, setHealth] = useState<HealthResponse | null>(initial?.health ?? null);
+  const [sessions, setSessions] = useState<SessionSummary[]>(initial?.sessions ?? []);
+  const [tools, setTools] = useState<ToolInfo[]>(initial?.tools ?? []);
+  const [messages, setMessages] = useState<TimelineMessage[]>(initial?.history.messages ?? []);
+  const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>(
+    initial?.health.pending_approvals ?? [],
+  );
   const [notices, setNotices] = useState<StatusNotice[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
-  const [isLoading, setIsLoading] = useState(true);
+  const [isLoading, setIsLoading] = useState(!initial);
+  const [viewVersion, setViewVersion] = useState(0);
   const [connectionError, setConnectionError] = useState<string | null>(null);
 
+  const sessionEpoch = useRef(0);
   const abortControllerRef = useRef<AbortController | null>(null);
   const activeAssistantIdRef = useRef<string | null>(null);
-  const lastEventSeqRef = useRef<number>(0);
+  const lastEventSeqRef = useRef<number>(initial?.history.event_seq ?? 0);
 
   const pushNotice = useCallback((level: StatusNotice["level"], text: string) => {
     const id = makeId("notice");
@@ -67,6 +76,13 @@ export function useAgentStore(): AgentStore {
   const dismissNotice = useCallback((id: string) => {
     setNotices((prev) => prev.filter((n) => n.id !== id));
   }, []);
+
+  useEffect(() => {
+    const notice = notices.find((n) => n.level === "info");
+    if (!notice) return;
+    const timer = window.setTimeout(() => dismissNotice(notice.id), 4000);
+    return () => window.clearTimeout(timer);
+  }, [notices, dismissNotice]);
 
   const refreshAll = useCallback(async () => {
     try {
@@ -91,8 +107,34 @@ export function useAgentStore(): AgentStore {
   }, []);
 
   useEffect(() => {
-    void refreshAll();
-  }, [refreshAll]);
+    if (!initial) void refreshAll();
+    return () => {
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+    };
+  }, [refreshAll, initial]);
+
+  useEffect(() => {
+    // A pending probe or a task in another session may finish while this view stays open.
+    if (!health?.profile?.testing && !health?.running_sessions?.some((id) => id !== health.session_id))
+      return;
+    let active = true;
+    const timer = window.setInterval(async () => {
+      try {
+        const [h, rows] = await Promise.all([apiClient.getHealth(), apiClient.listSessions()]);
+        if (active && h.session_id === health.session_id) {
+          setHealth(h);
+          setSessions(rows);
+        }
+      } catch {
+        /* A failed status poll must not replace the current view. */
+      }
+    }, 2000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [health, apiClient]);
 
   const ensureAssistantMessage = useCallback((): string => {
     if (activeAssistantIdRef.current) {
@@ -119,8 +161,10 @@ export function useAgentStore(): AgentStore {
       switch (event.type) {
         case "agent_start": {
           // 若是从空白新对话草稿态首次发消息，立即同步侧边栏会话列表与当前会话 ID
+          const source = abortControllerRef.current;
           void Promise.all([apiClient.getHealth(), apiClient.listSessions()])
             .then(([h, sess]) => {
+              if (source !== abortControllerRef.current) return;
               setHealth(h);
               setSessions(sess);
             })
@@ -166,6 +210,7 @@ export function useAgentStore(): AgentStore {
                       ...m,
                       content: event.data.content || m.content,
                       reasoning: event.data.reasoning || m.reasoning,
+                      model: event.data.model,
                       stop_reason: event.data.stop_reason ?? m.stop_reason,
                     }
                   : m,
@@ -177,16 +222,12 @@ export function useAgentStore(): AgentStore {
         case "tool_start": {
           const fallbackId = activeAssistantIdRef.current ?? makeId("asst");
           setMessages((prev) => {
-            const hasOwner = prev.some((m) =>
-              m.tool_calls.some((tc) => tc.id === event.data.tool_call_id),
-            );
+            const hasOwner = prev.some((m) => m.tool_calls.some((tc) => tc.id === event.data.tool_call_id));
             if (hasOwner) {
               return prev.map((m) => ({
                 ...m,
                 tool_calls: m.tool_calls.map((tc) =>
-                  tc.id === event.data.tool_call_id
-                    ? { ...tc, status: "running", is_error: false }
-                    : tc,
+                  tc.id === event.data.tool_call_id ? { ...tc, status: "running", is_error: false } : tc,
                 ),
               }));
             }
@@ -201,9 +242,7 @@ export function useAgentStore(): AgentStore {
             if (existingTarget) {
               activeAssistantIdRef.current = fallbackId;
               return prev.map((m) =>
-                m.id === fallbackId
-                  ? { ...m, tool_calls: [...m.tool_calls, newToolCall] }
-                  : m,
+                m.id === fallbackId ? { ...m, tool_calls: [...m.tool_calls, newToolCall] } : m,
               );
             }
             activeAssistantIdRef.current = fallbackId;
@@ -226,9 +265,7 @@ export function useAgentStore(): AgentStore {
             prev.map((m) => ({
               ...m,
               tool_calls: m.tool_calls.map((tc) =>
-                tc.id === event.data.tool_call_id
-                  ? { ...tc, partial_result: event.data.partial_result }
-                  : tc,
+                tc.id === event.data.tool_call_id ? { ...tc, partial_result: event.data.partial_result } : tc,
               ),
             })),
           );
@@ -260,6 +297,7 @@ export function useAgentStore(): AgentStore {
             return [
               ...prev,
               {
+                session_id: event.data.session_id,
                 approval_id: event.data.approval_id,
                 tool_name: event.data.tool_name,
                 args: event.data.args,
@@ -270,9 +308,7 @@ export function useAgentStore(): AgentStore {
           break;
         }
         case "approval_resolved": {
-          setPendingApprovals((prev) =>
-            prev.filter((item) => item.approval_id !== event.data.approval_id),
-          );
+          setPendingApprovals((prev) => prev.filter((item) => item.approval_id !== event.data.approval_id));
           break;
         }
         case "context_compacted": {
@@ -318,10 +354,11 @@ export function useAgentStore(): AgentStore {
   );
 
   const sendMessage = useCallback(
-    async (text: string) => {
+    async (text: string, rejected: () => void) => {
       const trimmed = text.trim();
-      if (!trimmed || isStreaming) return;
+      if (!trimmed || isStreaming || isLoading || abortControllerRef.current) return;
 
+      const epoch = ++sessionEpoch.current;
       const userMsg: TimelineMessage = {
         id: makeId("user"),
         role: "user",
@@ -338,10 +375,22 @@ export function useAgentStore(): AgentStore {
       abortControllerRef.current = controller;
 
       try {
-        await apiClient.streamChat(trimmed, handleStreamEvent, controller.signal);
+        await apiClient.streamChat(
+          trimmed,
+          (event) => {
+            if (abortControllerRef.current === controller) handleStreamEvent(event);
+          },
+          controller.signal,
+          health?.session_id ?? undefined,
+          health?.profile?.version,
+        );
       } catch (err) {
         if ((err as Error).name !== "AbortError") {
-          pushNotice("error", err instanceof Error ? err.message : String(err));
+          if (abortControllerRef.current === controller) {
+            rejected();
+            setMessages((prev) => prev.filter((m) => m.id !== userMsg.id));
+            pushNotice("error", err instanceof Error ? err.message : String(err));
+          }
         }
       } finally {
         if (abortControllerRef.current === controller) {
@@ -352,6 +401,7 @@ export function useAgentStore(): AgentStore {
           // 同步最新会话条目数与健康状态
           try {
             const [h, sess] = await Promise.all([apiClient.getHealth(), apiClient.listSessions()]);
+            if (epoch !== sessionEpoch.current) return;
             setHealth(h);
             setSessions(sess);
           } catch {
@@ -360,20 +410,22 @@ export function useAgentStore(): AgentStore {
         }
       }
     },
-    [handleStreamEvent, isStreaming, pushNotice],
+    [handleStreamEvent, health?.profile?.version, health?.session_id, isLoading, isStreaming, pushNotice],
   );
 
   const abort = useCallback(async () => {
+    const source = abortControllerRef.current;
     try {
-      await apiClient.abortChat();
+      await apiClient.abortChat(health?.session_id ?? undefined);
     } catch {
       // 忽略网络错误，直接中断前端流
     }
-    abortControllerRef.current?.abort();
-  }, []);
+    source?.abort();
+  }, [health?.session_id]);
 
   const attachRunningSession = useCallback(
     async (sessionId: string, afterSeq = 0) => {
+      const epoch = ++sessionEpoch.current;
       abortControllerRef.current?.abort();
       const controller = new AbortController();
       abortControllerRef.current = controller;
@@ -382,7 +434,9 @@ export function useAgentStore(): AgentStore {
       try {
         await apiClient.subscribeSessionEvents(
           sessionId,
-          handleStreamEvent,
+          (event) => {
+            if (abortControllerRef.current === controller) handleStreamEvent(event);
+          },
           controller.signal,
           afterSeq,
         );
@@ -401,6 +455,7 @@ export function useAgentStore(): AgentStore {
               apiClient.listSessions(),
               apiClient.getCurrentMessages(),
             ]);
+            if (epoch !== sessionEpoch.current) return;
             setHealth(h);
             setSessions(sess);
             setMessages(history.messages);
@@ -415,7 +470,9 @@ export function useAgentStore(): AgentStore {
     [handleStreamEvent, pushNotice],
   );
 
-  const attachRunningSessionRef = useRef<((sessionId: string, afterSeq?: number) => Promise<void>) | null>(null);
+  const attachRunningSessionRef = useRef<((sessionId: string, afterSeq?: number) => Promise<void>) | null>(
+    null,
+  );
   attachRunningSessionRef.current = attachRunningSession;
 
   useEffect(() => {
@@ -424,46 +481,39 @@ export function useAgentStore(): AgentStore {
     }
   }, [health?.running, health?.session_id]);
 
-  const createSession = useCallback(async () => {
-    try {
+  // 切换视图时只退订当前 SSE。后台任务继续运行，切回时从已持久化的序号续接。
+  const switchSession = useCallback(
+    async (sessionId?: string) => {
+      ++sessionEpoch.current;
+      setIsLoading(true);
       abortControllerRef.current?.abort();
       abortControllerRef.current = null;
+      activeAssistantIdRef.current = null;
       setIsStreaming(false);
-      const res = await apiClient.resetDraftSession();
-      setMessages(res.messages);
-      lastEventSeqRef.current = res.event_seq ?? 0;
-      const [h, sess] = await Promise.all([apiClient.getHealth(), apiClient.listSessions()]);
-      setHealth(h);
-      setSessions(sess);
-      setPendingApprovals(h.pending_approvals ?? []);
-      pushNotice("info", "已切换到新对话，发送消息后将自动创建会话");
-    } catch (err) {
-      pushNotice("error", err instanceof Error ? err.message : String(err));
-    }
-  }, [pushNotice]);
-
-  const resumeSession = useCallback(
-    async (sessionId: string) => {
+      setNotices([]);
       try {
-        abortControllerRef.current?.abort();
-        abortControllerRef.current = null;
-        setIsStreaming(false);
-        const res = await apiClient.resumeSession(sessionId);
-        setMessages(res.messages);
-        const afterSeq = res.event_seq ?? 0;
-        lastEventSeqRef.current = afterSeq;
+        const history = sessionId
+          ? await apiClient.resumeSession(sessionId)
+          : await apiClient.resetDraftSession();
         const [h, sess] = await Promise.all([apiClient.getHealth(), apiClient.listSessions()]);
+        lastEventSeqRef.current = history.event_seq ?? 0;
+        setMessages(history.messages);
         setHealth(h);
         setSessions(sess);
         setPendingApprovals(h.pending_approvals ?? []);
+        setConnectionError(null);
+        setViewVersion((version) => version + 1);
         if (h.running && h.session_id) {
-          void attachRunningSession(h.session_id, afterSeq);
+          void attachRunningSession(h.session_id, lastEventSeqRef.current);
         }
       } catch (err) {
         pushNotice("error", err instanceof Error ? err.message : String(err));
+        await refreshAll();
+      } finally {
+        setIsLoading(false);
       }
     },
-    [attachRunningSession, pushNotice],
+    [attachRunningSession, pushNotice, refreshAll],
   );
 
   const renameSession = useCallback(
@@ -484,7 +534,10 @@ export function useAgentStore(): AgentStore {
     async (sessionId: string) => {
       try {
         const res = await apiClient.deleteSession(sessionId);
-        setMessages(res.messages);
+        if (sessionId === health?.session_id) {
+          setMessages(res.messages);
+          setViewVersion((version) => version + 1);
+        }
         const [h, sess] = await Promise.all([apiClient.getHealth(), apiClient.listSessions()]);
         setHealth(h);
         setSessions(sess);
@@ -492,29 +545,33 @@ export function useAgentStore(): AgentStore {
         pushNotice("error", err instanceof Error ? err.message : String(err));
       }
     },
-    [pushNotice],
+    [health?.session_id, pushNotice],
   );
 
   const clearSession = useCallback(async () => {
     try {
-      const res = await apiClient.clearChat();
+      if (!health?.session_id) return;
+      const res = await apiClient.clearChat(health.session_id);
       setMessages(res.messages);
+      setViewVersion((version) => version + 1);
+      setSessions((prev) => prev.map((item) => (item.is_active ? { ...item, entries: 0 } : item)));
       pushNotice("info", "已清空当前会话消息");
     } catch (err) {
       pushNotice("error", err instanceof Error ? err.message : String(err));
     }
-  }, [pushNotice]);
+  }, [pushNotice, health?.session_id]);
 
   const compactSession = useCallback(
     async (instructions?: string) => {
       try {
-        await apiClient.compactChat(instructions);
+        if (!health?.session_id) return;
+        await apiClient.compactChat(health.session_id, instructions);
         pushNotice("info", "上下文压缩完成");
       } catch (err) {
         pushNotice("error", err instanceof Error ? err.message : String(err));
       }
     },
-    [pushNotice],
+    [pushNotice, health?.session_id],
   );
 
   const updateConfig = useCallback(
@@ -546,6 +603,17 @@ export function useAgentStore(): AgentStore {
 
   return {
     health,
+    setProfile: (profile) =>
+      setHealth(
+        (h) =>
+          h && {
+            ...h,
+            profile,
+            model_configured: !!profile?.configured,
+            model: profile?.model ?? "",
+            provider: profile?.provider ?? h.provider,
+          },
+      ),
     sessions,
     tools,
     messages,
@@ -553,12 +621,13 @@ export function useAgentStore(): AgentStore {
     notices,
     isStreaming,
     isLoading,
+    viewVersion,
     connectionError,
     refreshAll,
     sendMessage,
     abort,
-    createSession,
-    resumeSession,
+    createSession: () => switchSession(),
+    resumeSession: switchSession,
     renameSession,
     deleteSession,
     clearSession,

@@ -12,12 +12,13 @@
 | 扩展消息、内容块或终态模型 | `src/llm/models.py`, `src/llm/config.py`, `src/llm/events.py`, `src/llm/stream.py` | `tests/test_llm_models.py`, `tests/test_stream.py` |
 | 修改凭据解析或 OAuth 刷新 | `src/llm/credentials.py`, `src/llm/errors.py`, `src/llm/auth/` | `tests/test_credentials.py`, `tests/test_auth.py` |
 | 调整 Agent 主循环、终态或重试 | `src/core/agent.py`, `src/core/loop/`, `src/core/retry.py`, `src/core/events.py`, `src/core/message_queue.py` | `tests/core/test_agent_runtime.py`, `tests/test_review_regressions.py` |
-| 修改上下文预算、落盘或摘要压缩 | `src/core/context.py`, `src/core/tool_history.py` | `tests/core/test_agent_runtime.py`, `tests/test_eval.py`, `tests/test_review_regressions.py` |
+| 修改请求视图、预算估算或摘要边界 | `src/core/context/manager.py`, `budget.py`, `cache.py`, `src/core/tool_history.py` | `tests/core/test_context.py`, `tests/test_eval.py`, `tests/test_review_regressions.py` |
+| 修改摘要提示、文件足迹、工具输出落盘或缓存恢复 | `src/core/context/summary.py`, `storage.py`, `src/core/session/session.py` | `tests/core/test_context.py`, `tests/core/test_persistence_paths.py`, `tests/core/test_session.py` |
 | 新增/修改工具装饰器、校验或调度 | `src/core/tools/core.py`, `src/core/tools/prompt.py`, `src/core/registry.py`, `src/core/tools/builtin/` | `tests/core/test_tools.py` |
 | 修改 JSONL 会话树、乐观锁或 Assets | `src/core/session/`, `src/core/paths.py` | `tests/core/test_session.py`, `tests/core/test_persistence_paths.py` |
 | 修改 Hooks、Extensions、Plugins、Skills、Subagents、Memory 或 TaskStore | `src/core/hooks.py`, `src/core/extensions.py`, `src/core/ecosystem.py`, `src/core/plugins.py`, `src/core/skills.py`, `src/core/subagents.py`, `src/core/subagent_tasks.py`, `src/core/memory.py`, `src/core/task_store.py`, `src/core/background.py` | `tests/core/test_agent_runtime.py`, `tests/test_review_regressions.py` |
 | 修改编码助手 CLI、工作区工具集或审批策略 | `src/agent_lab/app.py`, `src/agent_lab/cli.py`, `src/agent_lab/approval.py`, `src/agent_lab/tools/` | `tests/test_coding_assistant.py` |
-| 修改 Web FastAPI/SSE 后端或前端工作台 | `src/agent_lab/web/`, `web/src/` | `tests/test_web_service.py`（前端：`cd web && npx tsc --noEmit`） |
+| 修改 Web FastAPI/SSE 后端或前端工作台 | `src/agent_lab/web/`, `web/src/` | `tests/test_web_service.py`、`tests/test_web_workbench.py`（前端：`cd web && npx tsc --noEmit`） |
 | 调整 τ-bench 评测策略或指标 | `eval/experiment.py`, `eval/policies.py`, `eval/metrics.py`, `eval/report.py`, `eval/tau.py` | `tests/test_eval.py` |
 
 ---
@@ -49,6 +50,12 @@
 
 - **`tests/`**：面向 `llm` 适配层（配置、模型、OpenAI/DeepSeek Provider、流式聚合、凭据与 OAuth 认证）、`agent_lab` 编码助手 CLI/工具/Web 服务、`eval` 评测逻辑及代码审查回归用例（`tests/test_review_regressions.py`）。
 - **`tests/core/`**：核心运行时契约测试套件，覆盖 Agent 循环、工具并发/串行与超时隔离、会话 `O_APPEND` 与乐观锁、图片资产与路径兼容等。`tests/core/fakes.py` 提供了可复用的 `FakeLLM` 与 `response()` 辅助构造函数，新增运行时测试建议直接复用。
+
+### 调试上下文压缩
+
+- 用 `FakeLLM` 按调用顺序提供摘要和主回复。摘要请求使用 `tools=[]`，可通过 `llm.calls` 核对旧摘要、增量消息和保留尾部。构造缓存场景时使用 `restore_cache()` 和 `prepare()`。
+- 检查事件顺序时，在 `agent.subscribe()` 注册的监听器里重新打开会话。收到 `ContextCompacted` 时应能读取新摘要。同一节点连续压缩时，以最后一次成功写入为准。
+- 评测中的 `rolling` 通过 `_should_compact(tokens, *, has_cache)` 定制触发条件。首次判断计入工具定义开销，之后随切点推进更新摘要。它关闭落盘预览和用量校准，切点、摘要及失败处理和默认策略共用。
 
 ### 必跑验证命令
 

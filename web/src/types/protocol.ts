@@ -3,9 +3,15 @@ export type ApprovalPolicy = "auto" | "safe" | "ask";
 export interface HealthResponse {
   status: "ok";
   workspace: string;
+  project_id: string;
+  writable: boolean;
+  session_writable: boolean;
+  model_configured: boolean;
+  profile: import("./workbench").ModelProfile | null;
   provider: string;
   model: string;
   approval: ApprovalPolicy;
+  min_approval: ApprovalPolicy;
   enable_shell: boolean;
   max_turns: number;
   session_id: string | null;
@@ -49,6 +55,7 @@ export interface TimelineMessage {
   content: string;
   reasoning: string;
   tool_calls: TimelineToolCall[];
+  model?: string | null;
   stop_reason?: string | null;
   timestamp?: number | null;
 }
@@ -88,7 +95,13 @@ export type AgentStreamEvent =
   | {
       type: "message_end";
       timestamp: number;
-      data: { role: string; content: string; reasoning: string; stop_reason?: string | null };
+      data: {
+        role: string;
+        content: string;
+        reasoning: string;
+        model?: string | null;
+        stop_reason?: string | null;
+      };
     }
   | {
       type: "tool_start";
@@ -114,7 +127,7 @@ export type AgentStreamEvent =
   | {
       type: "approval_required";
       timestamp: number;
-      data: { approval_id: string; tool_name: string; args: Record<string, unknown> };
+      data: { approval_id: string; session_id: string; tool_name: string; args: Record<string, unknown> };
     }
   | {
       type: "approval_resolved";

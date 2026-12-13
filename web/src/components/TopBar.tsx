@@ -1,95 +1,126 @@
-import React from "react";
-import type { HealthResponse } from "../types/protocol";
+﻿import {
+  Ellipsis,
+  FolderClosed,
+  Moon,
+  PanelLeftOpen,
+  Shrink,
+  Sun,
+  Trash2,
+  Keyboard,
+  ChevronRight,
+} from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import type { AgentStore } from "../store/useAgentStore";
 
 interface TopBarProps {
+  store: AgentStore;
   sidebarOpen: boolean;
-  onToggleSidebar: () => void;
-  sessionTitle: string;
-  health: HealthResponse | null;
-  isStreaming: boolean;
+  onOpen: () => void;
+  onNavigate: (id: string) => void;
   theme: "light" | "dark";
   onToggleTheme: () => void;
-  onCompact: () => void;
-  onClear: () => void;
 }
 
-export const TopBar: React.FC<TopBarProps> = ({
-  sidebarOpen,
-  onToggleSidebar,
-  sessionTitle,
-  health,
-  isStreaming,
-  theme,
-  onToggleTheme,
-  onCompact,
-  onClear,
-}) => {
+export function TopBar({ store, sidebarOpen, onOpen, onNavigate, theme, onToggleTheme }: TopBarProps) {
+  const [more, setMore] = useState(false);
+  const actions = useRef<HTMLDivElement>(null);
+  const { health, isStreaming, connectionError } = store;
+  const workspace = health?.workspace.split(/[\\/]/).filter(Boolean).pop();
+  const current = store.sessions.find((s) => s.id === health?.session_id);
+  const title =
+    current?.name || store.messages.find((m) => m.role === "user")?.content.split("\n")[0] || "新对话";
+  const disabled =
+    !health?.session_writable ||
+    !health.session_id ||
+    !store.messages.length ||
+    isStreaming ||
+    store.isLoading;
+
+  useEffect(() => {
+    if (!more) return;
+    const close = (e: Event) => {
+      if (!actions.current?.contains(e.target as Node)) setMore(false);
+    };
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMore(false);
+    };
+    document.addEventListener("pointerdown", close);
+    document.addEventListener("focusin", close);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", close);
+      document.removeEventListener("focusin", close);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [more]);
+
+  const status = connectionError ? "连接中断" : !health ? "连接中" : "服务已连接";
   return (
     <header className="topbar">
-      <div className="topbar-left">
+      <div className="breadcrumbs">
         {!sidebarOpen && (
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={onToggleSidebar}
-            title="展开侧边栏"
-            aria-label="展开侧边栏"
-          >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-              <rect x="3" y="4" width="18" height="16" rx="3" />
-              <path d="M9 4v16" />
-            </svg>
+          <button className="icon-btn" aria-label="展开侧边栏" onClick={onOpen}>
+            <PanelLeftOpen />
           </button>
         )}
-        <span className="topbar-title" title={sessionTitle}>
-          {sessionTitle}
-        </span>
-        {isStreaming && (
-          <span className="meta-pill">
-            <span className="status-dot busy" />
-            运行中
-          </span>
-        )}
+        <FolderClosed className="folder-icon" />
+        <button className="workspace-name" onClick={() => onNavigate("projects")} title={health?.workspace}>
+          {workspace || "工作区"}
+        </button>
+        <ChevronRight className="crumb-divider" />
+        <strong title={title}>{title}</strong>
       </div>
-
-      <div className="topbar-right">
+      <div className="top-actions">
+        <span className="connection" title={status} aria-label={status}>
+          <i className={connectionError ? "offline" : !health ? "busy" : ""} />
+          <span>{status}</span>
+        </span>
         <button
-          type="button"
-          className="btn btn-ghost"
-          disabled={!health?.session_id || isStreaming}
-          onClick={onCompact}
-          title="手动压缩当前会话上下文"
-        >
-          压缩
-        </button>
-        <button
-          type="button"
-          className="btn btn-ghost"
-          disabled={!health?.session_id || isStreaming}
-          onClick={onClear}
-          title="清空当前会话历史"
-        >
-          清空
-        </button>
-        <button
-          type="button"
           className="icon-btn"
           onClick={onToggleTheme}
-          title={theme === "dark" ? "切换为浅色主题" : "切换为深色主题"}
+          title={theme === "dark" ? "切换浅色主题" : "切换深色主题"}
           aria-label="切换主题"
         >
-          {theme === "dark" ? (
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-              <circle cx="12" cy="12" r="4" />
-              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
-            </svg>
-          ) : (
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-            </svg>
-          )}
+          {theme === "dark" ? <Sun /> : <Moon />}
         </button>
+        <div className="more" ref={actions}>
+          <button
+            className="icon-btn"
+            title="更多操作"
+            aria-label="更多操作"
+            aria-expanded={more}
+            onClick={() => setMore(!more)}
+          >
+            <Ellipsis />
+          </button>
+          {more && (
+            <div className="popover" onClick={() => setMore(false)}>
+              <button
+                disabled={disabled || !health?.model_configured}
+                onClick={() => void store.compactSession()}
+              >
+                <Shrink />
+                压缩上下文
+              </button>
+              <button onClick={() => onNavigate("keys")}>
+                <Keyboard />
+                键盘快捷键
+              </button>
+              <button
+                disabled={disabled}
+                className="danger"
+                onClick={() => {
+                  if (window.confirm("确定清空当前会话的全部历史？此操作无法撤销。"))
+                    void store.clearSession();
+                }}
+              >
+                <Trash2 />
+                清空会话
+              </button>
+            </div>
+          )}
+        </div>
       </div>
     </header>
   );
-};
+}

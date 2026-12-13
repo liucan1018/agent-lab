@@ -1,332 +1,307 @@
-import React, { useState } from "react";
+﻿import { useState, type FC } from "react";
+import { ChevronRight, FileCode2, MessageSquare, Pencil, Search, Trash2 } from "lucide-react";
 import { getAuthToken, setAuthToken } from "../api/client";
 import type { AgentStore } from "../store/useAgentStore";
 import type { ApprovalPolicy } from "../types/protocol";
 
 export interface SidebarPanelProps {
   store: AgentStore;
+  onSelect?: () => void;
 }
 
 export interface SidebarPanelDefinition {
   id: string;
   label: string;
   order?: number;
-  render: React.FC<SidebarPanelProps>;
+  render: FC<SidebarPanelProps>;
 }
 
 const panels = new Map<string, SidebarPanelDefinition>();
 
-/** 注册侧边栏面板（例如后续扩展 Memory、Tasks、Subagents 面板只需调用此函数）。 */
-export function registerPanel(panel: SidebarPanelDefinition): void {
+export function registerPanel(panel: SidebarPanelDefinition) {
   panels.set(panel.id, panel);
 }
 
-export function getRegisteredPanels(): SidebarPanelDefinition[] {
+export function getRegisteredPanels() {
   return Array.from(panels.values()).sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
 }
 
-const SessionsPanel: React.FC<SidebarPanelProps> = ({ store }) => {
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [draftName, setDraftName] = useState<string>("");
+/** 会话索引可能来自旧版 ISO 时间，也可能是 JSONL 首行的 Unix 秒。 */
+function sessionDate(raw: string) {
+  const seconds = Number(raw);
+  const date = new Date(Number.isFinite(seconds) ? seconds * 1000 : raw);
+  return Number.isNaN(date.valueOf())
+    ? ""
+    : date.toLocaleString("zh-CN", {
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      });
+}
 
-  const beginEdit = (id: string, currentName?: string | null) => {
-    setEditingId(id);
-    setDraftName(currentName ?? "");
-  };
-
-  const commitEdit = (id: string, originalName?: string | null) => {
-    const trimmed = draftName.trim();
-    const prev = (originalName ?? "").trim();
-    setEditingId(null);
-    if (trimmed !== prev) {
-      void store.renameSession(id, trimmed);
-    }
-  };
+export function SessionsPanel({ store, onSelect, search = false }: SidebarPanelProps & { search?: boolean }) {
+  const [editing, setEditing] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  const sessions = store.sessions.filter((s) =>
+    (s.id + " " + (s.name || "")).toLowerCase().includes(query.trim().toLowerCase()),
+  );
 
   return (
-    <div className="list-stack">
-      <div className="sidebar-section-label">最近会话</div>
-
-      {store.sessions.length === 0 ? (
-        <div style={{ color: "var(--text-muted)", fontSize: 12, padding: "8px 10px" }}>
-          暂无历史会话
+    <>
+      {search && (
+        <label className="search-field">
+          <Search />
+          <input
+            data-initial-focus
+            placeholder="输入会话名称或 ID"
+            aria-label="搜索会话"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+        </label>
+      )}
+      {!sessions.length && (
+        <div className="empty-history">
+          {store.isLoading ? "加载中…" : query ? "没有匹配的会话" : "暂无历史会话"}
         </div>
-      ) : (
-        store.sessions.map((s) => {
-          const isEditing = editingId === s.id;
-          const displayTitle = s.name || s.id;
-          return (
-            <div
-              key={s.id}
-              className={`list-item ${s.is_active ? "active" : ""}`}
-              onClick={() => {
-                if (!isEditing && !s.is_active) {
-                  void store.resumeSession(s.id);
-                }
-              }}
-            >
-              <div className="list-item-main">
-                {isEditing ? (
-                  <input
-                    type="text"
-                    value={draftName}
-                    placeholder={s.id}
-                    maxLength={120}
-                    autoFocus
-                    onFocus={(e) => e.currentTarget.select()}
-                    onClick={(e) => e.stopPropagation()}
-                    onChange={(e) => setDraftName(e.target.value)}
-                    onBlur={() => commitEdit(s.id, s.name)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        commitEdit(s.id, s.name);
-                      } else if (e.key === "Escape") {
-                        e.preventDefault();
-                        setEditingId(null);
-                      }
-                    }}
-                    style={{
-                      width: "100%",
-                      padding: "2px 6px",
-                      fontSize: 12.5,
-                      borderRadius: 6,
-                      border: "1px solid var(--border-strong)",
-                      background: "var(--bg-surface)",
-                      color: "var(--text-primary)",
-                      outline: "none",
-                    }}
-                  />
-                ) : (
-                  <div
-                    className="list-item-title"
-                    title={s.name ? `${s.name} (${s.id})` : s.id}
-                    onDoubleClick={(e) => {
-                      if (!s.is_running) {
-                        e.stopPropagation();
-                        beginEdit(s.id, s.name);
-                      }
-                    }}
-                  >
-                    {displayTitle}
+      )}
+      {sessions.map((s) => {
+        const date = sessionDate(s.created_at);
+        const label = s.name || "会话 " + (date || s.id.slice(-8));
+        const busy = s.is_running || (s.is_active && store.isStreaming);
+        return (
+          <div key={s.id} className={"session-row" + (s.is_active ? " selected" : "")}>
+            {editing === s.id ? (
+              <input
+                className="field"
+                aria-label="会话名称"
+                autoFocus
+                defaultValue={s.name || ""}
+                maxLength={120}
+                placeholder={label}
+                onFocus={(e) => e.target.select()}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing) return;
+                  if (e.key === "Enter") e.currentTarget.blur();
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    e.currentTarget.value = s.name || "";
+                    e.currentTarget.blur();
+                  }
+                }}
+                onBlur={(e) => {
+                  const name = e.currentTarget.value.trim();
+                  setEditing(null);
+                  if (name !== (s.name || "")) void store.renameSession(s.id, name);
+                }}
+              />
+            ) : (
+              <>
+                <button
+                  className="session-link"
+                  title={label + " · " + s.id}
+                  aria-current={s.is_active}
+                  disabled={store.isLoading}
+                  onClick={() => {
+                    if (!s.is_active) void store.resumeSession(s.id);
+                    onSelect?.();
+                  }}
+                >
+                  <MessageSquare />
+                  <span>
+                    {label}
+                    {search && (
+                      <small>
+                        {s.entries} 条记录 · {s.name && date ? date : s.id}
+                      </small>
+                    )}
+                  </span>
+                  {busy && <i className="busy" aria-label="运行中" />}
+                </button>
+                {!busy && store.health?.session_writable && (
+                  <div className="session-actions">
+                    <button
+                      className="icon-btn"
+                      title="重命名会话"
+                      aria-label="重命名会话"
+                      onClick={() => setEditing(s.id)}
+                    >
+                      <Pencil />
+                    </button>
+                    <button
+                      className="icon-btn danger"
+                      title="删除会话"
+                      aria-label="删除会话"
+                      disabled={store.isLoading}
+                      onClick={() => {
+                        if (window.confirm("确定删除「" + label + "」及全部会话记录？此操作无法撤销。"))
+                          void store.deleteSession(s.id);
+                      }}
+                    >
+                      <Trash2 />
+                    </button>
                   </div>
                 )}
-                <div className="list-item-sub">
-                  <span>{s.entries} 条记录</span>
-                  {s.is_running && <span className="badge running">运行中</span>}
-                </div>
-              </div>
-              {!isEditing && (
-                <div className="list-item-actions">
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    style={{ width: 24, height: 24 }}
-                    title={s.is_running ? "运行中的会话不可重命名" : "重命名会话"}
-                    aria-label="重命名会话"
-                    disabled={Boolean(s.is_running)}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      beginEdit(s.id, s.name);
-                    }}
-                  >
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                      <path d="M17 3a2.85 2.85 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
-                    </svg>
-                  </button>
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    style={{ width: 24, height: 24 }}
-                    title={s.is_running ? "运行中的会话不可删除" : "删除会话"}
-                    aria-label="删除会话"
-                    disabled={Boolean(s.is_running)}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void store.deleteSession(s.id);
-                    }}
-                  >
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                      <path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6" />
-                    </svg>
-                  </button>
-                </div>
-              )}
-            </div>
-          );
-        })
-      )}
-    </div>
+              </>
+            )}
+          </div>
+        );
+      })}
+    </>
   );
-};
+}
 
-const ToolsPanel: React.FC<SidebarPanelProps> = ({ store }) => {
-  if (store.tools.length === 0) {
-    return (
-      <div style={{ color: "var(--text-muted)", fontSize: 12, padding: "8px 4px" }}>
-        暂无已激活工具
-      </div>
-    );
-  }
+function ToolsPanel({ store }: SidebarPanelProps) {
+  if (!store.tools.length) return <p>暂无可用工具</p>;
+  return store.tools.map((tool) => (
+    <details key={tool.name} className="tool-detail">
+      <summary>
+        <FileCode2 />
+        <code>{tool.name}</code>
+        {tool.is_parallel_safe && <span className="badge completed">可并行</span>}
+        <ChevronRight />
+      </summary>
+      <p>{tool.description || tool.prompt_snippet}</p>
+      <pre className="tool-pre">{JSON.stringify(tool.parameters, null, 2)}</pre>
+    </details>
+  ));
+}
+
+export const approvalLabels = { safe: "安全模式", ask: "逐次确认", auto: "自动执行" };
+
+export function ApprovalSelect({ store }: SidebarPanelProps) {
+  const h = store.health;
+  if (!h) return null;
+  const policies = ["auto", "safe", "ask"];
   return (
-    <div className="list-stack">
-      {store.tools.map((t) => (
-        <div
-          key={t.name}
-          style={{
-            padding: "8px 10px",
-            borderRadius: "var(--radius-sm)",
-            border: "1px solid var(--border)",
-            background: "var(--bg-app)",
-          }}
+    <select
+      aria-label="工具审批策略"
+      value={h.approval}
+      disabled={store.isStreaming || Boolean(h.running_sessions?.length)}
+      onChange={(e) => void store.updateConfig({ approval: e.target.value as ApprovalPolicy })}
+    >
+      {Object.entries(approvalLabels).map(([value, label]) => (
+        <option
+          key={value}
+          value={value}
+          disabled={policies.indexOf(value) < policies.indexOf(h.min_approval)}
         >
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 6,
-              marginBottom: 4,
-            }}
-          >
-            <code style={{ fontFamily: "var(--font-mono)", fontSize: 12, fontWeight: 600 }}>
-              {t.name}
-            </code>
-            {t.is_parallel_safe && <span className="badge completed">并发安全</span>}
+          {label}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+function SettingsPanel({ store }: SidebarPanelProps) {
+  const h = store.health;
+  const [token, setToken] = useState(getAuthToken);
+  const busy = store.isStreaming || Boolean(h?.running_sessions?.length);
+  const save = (value: string) => {
+    setToken(value);
+    setAuthToken(value);
+    void store.refreshAll();
+  };
+  return (
+    <div className="settings">
+      {h && (
+        <>
+          <div className="setting">
+            <span>工作区</span>
+            <code>{h.workspace}</code>
           </div>
-          <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-            {t.prompt_snippet || t.description}
+          <div className="setting">
+            <span>当前模型</span>
+            <code>{h.model_configured ? h.provider + " / " + h.model : "尚未配置模型"}</code>
           </div>
+          <label className="setting">
+            工具审批
+            <ApprovalSelect store={store} />
+          </label>
+          <p>
+            {
+              {
+                safe: "执行高风险 Shell 命令前询问。",
+                ask: "写入、编辑文件或执行命令前询问。",
+                auto: "所有工具调用自动执行。",
+              }[h.approval]
+            }
+            审批范围受服务启动配置限制。
+          </p>
+          <label className="setting">
+            启用 Shell 工具
+            <input
+              type="checkbox"
+              checked={h.enable_shell}
+              disabled={busy || !h.writable}
+              onChange={(e) => void store.updateConfig({ enable_shell: e.target.checked })}
+            />
+          </label>
+          <label className="setting">
+            最大推理轮次
+            <input
+              type="number"
+              className="field"
+              min={1}
+              max={200}
+              key={h.max_turns}
+              defaultValue={h.max_turns}
+              disabled={busy}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") e.currentTarget.blur();
+              }}
+              onBlur={(e) => {
+                const value = e.target.valueAsNumber;
+                e.target.value = String(h.max_turns);
+                if (Number.isInteger(value) && value >= 1 && value <= 200 && value !== h.max_turns)
+                  void store.updateConfig({ max_turns: value });
+              }}
+            />
+          </label>
+        </>
+      )}
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          save(token);
+        }}
+      >
+        <label htmlFor="web-token">Web 服务访问令牌</label>
+        <p>仅用于匹配后端 --auth-token，会保存在此浏览器。请勿填写模型 API Key。</p>
+        <div className="token-row">
+          <input
+            className="field"
+            id="web-token"
+            type="password"
+            autoComplete="off"
+            placeholder="未开启鉴权时留空"
+            value={token}
+            onChange={(e) => setToken(e.target.value)}
+          />
+          <button className="btn btn-primary" disabled={busy}>
+            保存
+          </button>
+          {token && (
+            <button type="button" className="btn" disabled={busy} onClick={() => save("")}>
+              清除
+            </button>
+          )}
         </div>
+      </form>
+      {store.connectionError && <p className="danger">{store.connectionError}</p>}
+      {store.notices.slice(-1).map((n) => (
+        <p key={n.id} role="status" className={n.level === "error" ? "danger" : ""}>
+          {n.text}
+        </p>
       ))}
     </div>
   );
-};
+}
 
-const SettingsPanel: React.FC<SidebarPanelProps> = ({ store }) => {
-  const health = store.health;
-  const [tokenInput, setTokenInput] = useState<string>(() => getAuthToken());
-
-  const saveToken = () => {
-    setAuthToken(tokenInput);
-    void store.refreshAll();
-  };
-
-  const clearToken = () => {
-    setTokenInput("");
-    setAuthToken(null);
-    void store.refreshAll();
-  };
-
-  const tokenSection = (
-    <div className="setting-row">
-      <span className="setting-label">API 鉴权 Token（可选）</span>
-      <div style={{ display: "flex", gap: 6, marginTop: 4 }}>
-        <input
-          type="password"
-          className="select-sm"
-          placeholder="匹配 --auth-token"
-          value={tokenInput}
-          onChange={(e) => setTokenInput(e.target.value)}
-          style={{ flex: 1, minWidth: 0 }}
-        />
-        <button type="button" className="btn btn-primary" onClick={saveToken} style={{ padding: "2px 8px", fontSize: 11 }}>
-          保存
-        </button>
-        {tokenInput && (
-          <button type="button" className="btn btn-ghost" onClick={clearToken} style={{ padding: "2px 6px", fontSize: 11 }}>
-            清除
-          </button>
-        )}
-      </div>
-    </div>
-  );
-
-  if (!health) {
-    return (
-      <div>
-        <div style={{ color: "var(--text-muted)", fontSize: 12, marginBottom: 8 }}>
-          未连接后端服务（如服务端开启了 --auth-token，请先配置下方 Token）
-        </div>
-        {tokenSection}
-      </div>
-    );
-  }
-
-  return (
-    <div>
-      {tokenSection}
-      <div className="setting-row">
-        <span className="setting-label">审批策略（Approval Policy）</span>
-        <select
-          className="select-sm"
-          value={health.approval}
-          disabled={store.isStreaming}
-          onChange={(e) => void store.updateConfig({ approval: e.target.value as ApprovalPolicy })}
-        >
-          <option value="safe">safe（拦截高危命令）</option>
-          <option value="ask">ask（所有写操作与命令需确认）</option>
-          <option value="auto">auto（自动放行）</option>
-        </select>
-      </div>
-
-      <div className="setting-row">
-        <label
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            cursor: "pointer",
-          }}
-        >
-          <span className="setting-label">启用 Shell 工具</span>
-          <input
-            type="checkbox"
-            checked={health.enable_shell}
-            disabled={store.isStreaming}
-            onChange={(e) => void store.updateConfig({ enable_shell: e.target.checked })}
-          />
-        </label>
-      </div>
-
-      <div className="setting-row">
-        <span className="setting-label">最大推理轮次（max_turns）</span>
-        <input
-          type="number"
-          min={1}
-          max={200}
-          className="select-sm"
-          defaultValue={health.max_turns}
-          disabled={store.isStreaming}
-          onBlur={(e) => {
-            const val = Number(e.target.value);
-            if (Number.isInteger(val) && val >= 1 && val !== health.max_turns) {
-              void store.updateConfig({ max_turns: val });
-            }
-          }}
-        />
-      </div>
-
-      <div className="setting-row" style={{ borderBottom: "none" }}>
-        <span className="setting-label">工作区路径</span>
-        <code
-          style={{
-            fontSize: 11.5,
-            fontFamily: "var(--font-mono)",
-            color: "var(--text-muted)",
-            wordBreak: "break-all",
-          }}
-        >
-          {health.workspace}
-        </code>
-      </div>
-    </div>
-  );
-};
-
-/** 注册默认侧边栏面板。 */
-export function registerBuiltinPanels(): void {
+export function registerBuiltinPanels() {
   registerPanel({ id: "sessions", label: "会话", order: 10, render: SessionsPanel });
-  registerPanel({ id: "tools", label: "工具", order: 20, render: ToolsPanel });
-  registerPanel({ id: "settings", label: "配置", order: 30, render: SettingsPanel });
+  registerPanel({ id: "tools", label: "工具箱", order: 20, render: ToolsPanel });
+  registerPanel({ id: "settings", label: "设置", order: 30, render: SettingsPanel });
 }

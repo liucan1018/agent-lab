@@ -1,0 +1,89 @@
+﻿.composer-area, .timeline-inner { width: min(760px, calc(100% - 80px)); margin-inline: auto; flex: none; }
+.composer-shell {
+  border-radius: 22px;
+  padding: 19px 16px 14px;
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--composer-shadow);
+  background: var(--bg-surface);
+  transition: border-color .18s, box-shadow .18s;
+}
+.composer-shell:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 62%, var(--border));
+  box-shadow: 0 0 0 3px #f27a3012, var(--composer-shadow);
+}
+.composer-shell textarea {
+  resize: none;
+  display: block;
+  padding: 0 5px;
+  width: 100%;
+  min-height: 66px;
+  max-height: min(25dvh, 230px);
+  background: transparent;
+  outline: none;
+  border: none;
+  font-size: 16px;
+  line-height: 1.65;
+}
+.composer-shell textarea::placeholder { color: var(--text-muted); opacity: .86; }
+.composer-footer { display: flex; align-items: center; margin-top: 10px; gap: 7px; }
+.composer-footer .attach { width: 33px; height: 33px; margin-left: -3px; }
+.divider { width: 1px; height: 17px; flex: none; background: var(--border); }
+.model, .approval-select {
+  color: var(--text-secondary); display: inline-flex; align-items: center; gap: 7px;
+  font-size: 13px; line-height: 1.4; border-radius: 8px; padding: 8px;
+}
+.model { min-width: 0; font-weight: 500; }
+.model span, .file-status span { text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.approval-select { position: relative; flex: none; }
+.approval-select select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+.approval-select:focus-within { outline: 2px solid var(--accent); }
+.model:hover, .approval-select:hover { background: var(--bg-subtle); }
+.model svg.lucide, .approval-select svg.lucide { width: 16px; }
+.composer-footer svg.lucide-chevron-down { width: 13px; color: var(--text-muted); }
+.send {
+  background: var(--accent); color: white; height: 37px; width: 37px; margin-left: auto; flex: none;
+  border-radius: 12px; display: grid; place-items: center;
+}
+.send:disabled { opacity: .65; }
+.send:not(:disabled):hover { background: var(--accent-hover); }
+.send svg.lucide { width: 21px; height: 21px; stroke-width: 2.3; }
+.send.stop { background: var(--text-primary); color: var(--bg-app); }
+.stop svg.lucide { width: 14px; }
+.file-status {
+  display: flex; align-items: center; gap: 8px; padding: 3px 8px;
+  background: var(--bg-subtle); font-size: 12px; border-radius: 8px; margin-bottom: 12px;
+}
+.file-status span { max-width: 45%; }
+.file-status .icon-btn { margin-left: auto; width: 26px; height: 26px; }
+.quick-prompts { display: flex; gap: 11px; justify-content: center; margin-top: 23px; flex-wrap: wrap; }
+.quick-prompts button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  background: var(--bg-surface); color: var(--text-secondary); font-size: 13px;
+  border-radius: 20px; padding: 8px 16px; border: 1px solid var(--border); box-shadow: 0 1px 2px #4b371608;
+}
+.quick-prompts svg.lucide { width: 16px; stroke-width: 1.9; }
+.quick-prompts button:hover { border-color: var(--border-strong); box-shadow: var(--composer-shadow); transform: translateY(-2px); }
+[data-theme="dark"] .quick-prompts svg, [data-theme="dark"] .prompt-library svg { filter: brightness(1.38); }
+@media (max-width: 760px) {
+  .composer-area, .timeline-inner { width: calc(100% - 32px); }
+  .composer-shell { padding: 14px 11px 10px; border-radius: 18px; }
+  .composer-footer { gap: 4px; }
+  .model, .approval-select { font-size: 12px; gap: 4px; padding: 6px 4px; }
+  .composer-shell textarea { min-height: 58px; font-size: 16px; }
+  .send { width: 34px; height: 34px; border-radius: 11px; }
+  .quick-prompts { gap: 8px; margin-top: 18px; }
+  .quick-prompts button { font-size: 12px; padding: 8px 12px; }
+}
+@media (max-width: 480px) {
+  .quick-prompts { display: grid; grid-template-columns: repeat(2, max-content); gap: 10px; }
+  .quick-prompts button { padding: 8px 18px; font-size: 13px; }
+  .composer-footer .model svg:first-child, .divider { display: none; }
+}
+@media (max-width: 360px) {
+  .approval-select span { display: none; }
+}
+@media (max-height: 480px) {
+  .composer-shell textarea { min-height: 36px; }
+  .composer-shell { padding-block: 10px; }
+  .composer-footer { margin-top: 4px; }
+}

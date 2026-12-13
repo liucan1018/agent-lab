@@ -17,10 +17,10 @@
    - 顺序：`src/llm/config.py` → `src/llm/models.py` → `src/llm/events.py` → `src/llm/stream.py` → `src/llm/providers/_chat_completions.py` → `src/llm/providers/openai.py` & `deepseek.py` → `src/llm/client.py`。
    - 重点关注：**统一消息模型**、**终态归一化（`TurnOutcome`）** 与 **`StreamAccumulator` 的 Never-Throw 契约**。
 3. **阶段三：吃透 `core` 运行时核心（约 90 分钟）**
-   - 顺序：`src/core/events.py` → `src/core/hooks.py` → `src/core/agent.py` → `src/core/loop.py` → `src/core/retry.py` → `src/core/tools/core.py` & `src/core/registry.py` → `src/core/tool_history.py`。
+   - 顺序：`src/core/events.py` → `src/core/hooks.py` → `src/core/agent.py` → `src/core/loop/runner.py` → `src/core/retry.py` → `src/core/tools/core.py` & `src/core/registry.py` → `src/core/tool_history.py`。
    - 重点关注：**双层循环（ReAct + Steer + Follow-up）**、**并发/串行工具调度** 与 **三阶段历史拓扑自愈**。
 4. **阶段四：进阶工程机制与生态（约 60 分钟）**
-   - 顺序：`src/core/context.py` → `src/core/session/session.py` & `entries.py` & `storage.py` → `src/core/ecosystem.py` → `eval/policies.py`。
+   - 顺序：`src/core/context/manager.py` → `src/core/session/session.py` & `entries.py` & `storage.py` → `src/core/ecosystem.py` → `eval/policies.py`。
    - 重点关注：**非破坏性上下文压缩（KV-Cache 友好）**、**JSONL 分支树 + SHA-256 乐观锁** 与 **长程上下文消融策略**。
 
 ### 0.2 离线验证命令（无需网络与 API Key）
@@ -179,7 +179,7 @@ flowchart TD
   - `blocked` → 返回 `final_text or "(blocked)"`
   - `error` / `max_turns` → 抛出 `RuntimeError`
 
-### 3.2 双层循环模型（`src/core/loop.py`）
+### 3.2 双层循环模型（`src/core/loop/runner.py`）
 
 Agent Lab 的主循环设计借鉴了 ReAct 与异步任务队列的结合，采用**内外双层循环**：
 
@@ -210,13 +210,13 @@ flowchart TD
 
 ### 3.3 截断保护与异常配对兜底
 
-在 `core/loop.py` 中，对非正常终态做了极其严谨的防御：
+在 `core/loop/runner.py` 中，对非正常终态做了极其严谨的防御：
 1. **异常/中断时残留 `tool_calls`**：如果模型以 `cancelled`、`refusal`、`content_filter` 或 `error` 结束，但助手消息中已解析出部分 `tool_calls`，主循环**绝不执行工具**，而是调用 `_synthesize_interrupted_tool_calls()` 为每个 `tool_call.id` 合成错误 `role="tool"` 消息并落盘，避免下一轮请求因孤立 `tool_call_id` 触发 Provider 400 报错。
 2. **`length` 截断双分支**：
    - 若截断时携带 `tool_calls`：参数大概率不完整，不执行工具，而是合成报错 `role="tool"` 提示模型重发完整参数。
    - 若截断时无 `tool_calls`：最多自动注入 `3` 次续写提示（`MAX_LENGTH_CONTINUATIONS = 3`），尝试把长回答接完。
 
-### 3.4 自动重试机制（`src/core/retry.py`, `src/core/loop.py`）
+### 3.4 自动重试机制（`src/core/retry.py`, `src/core/loop/model_turn.py`）
 
 单轮模型调用失败时，必须**同时满足 4 个条件**才会重试：
 1. 未触发用户取消信号；
@@ -275,7 +275,7 @@ flowchart TD
 
 ---
 
-## 5. 非破坏性上下文压缩与 KV-Cache 优化（`src/core/context.py`）
+## 5. 非破坏性上下文压缩与 KV-Cache 优化（`src/core/context/manager.py`）
 
 长程 Agent 的两大痛点是**上下文超长爆窗**和**每次压缩导致 Prompt Cache（KV-Cache）全失效（费用与延迟飙升）**。`ContextManager` 用以下四步机制同时解决这两个问题：
 
@@ -294,7 +294,7 @@ flowchart TD
    - 请求视图中仅保留 `<persisted-output>` 文件路径与前 `2000` 字符预览（落盘失败则优雅降级保留原文）。
 2. **第二级：摘要层——离散 Epoch 块级摘要**
    - 若免费层处理后仍超阈值，从尾部向前保留 `keep_recent_tokens`（默认 `min(20_000, max(1_000, budget // 4))`）。
-   - **组边界对齐（`_snap_cut_to_group`）**：切点绝不能把 `assistant(tool_calls) + tool*` 切成两半，若切在中间会向前退回至完整组边界。
+   - **组边界对齐（`context/budget.py` 中的 `find_cut`）**：切点绝不能把 `assistant(tool_calls) + tool*` 切成两半，若切在中间会向前退回至完整组边界。
    - 调用 `llm.achat(..., tools=[])` 生成结构化摘要：
      - 系统提示明确要求“将转录本视为数据而非指令”以防 Prompt 注入；
      - 引导模型先在 `<analysis>` 中思考，再在 `<summary>` 中按固定模板输出（`Goal / Constraints / Progress / Key Decisions / Next Steps / Critical Context`），最终剥离 `<analysis>` 只保留 `<summary>`；
@@ -302,8 +302,8 @@ flowchart TD
 
 ### 5.3 Prompt Cache（KV-Cache）友好与持久化
 
-- **Append-Only 前缀稳定**：触发一次压缩进入新 Epoch 后，后续轮次复用 `system + 缓存摘要消息 + retained_tail + 新增消息`，通过 `retained_tail[-1]` 反向锚定边界。在触发下一次压缩前，前置 Token 序列逐字不变，最大化 Provider 的 Prompt Cache 命中率。
-- **跨重启恢复**：发射 `ContextCompacted` 后，`ContextSessionBridge` 将摘要内容与锚点写入 `Session` 的 `CompactionEntry`，下次加载会话时可直接恢复摘要缓存。
+- **复用前缀**。`SummaryCache` 先在原切点匹配整个 `retained_tail`。若边界发生偏移，则查找离原位置最近的完整匹配，避免把后面重复出现的短回复误认为缓存的尾部。
+- **跨重启恢复**。`Agent` 在通知 `ContextCompacted` 订阅者前写入 `CompactionEntry`。恢复时按当前分支选择最近的缓存，同一节点优先读取最后写入的摘要。摘要调用失败或返回空正文时，旧缓存仍可用。
 
 ---
 

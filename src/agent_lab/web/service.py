@@ -16,6 +16,7 @@ from core.session import Session
 from llm.providers.registry import PROVIDER_REGISTRY
 
 from ..app import CodingAssistant, CodingAssistantConfig
+from .models import WebModels
 from .schemas import (
     ConfigUpdateRequest,
     HealthResponse,
@@ -82,6 +83,10 @@ class WebAgentService:
         assistant: CodingAssistant | None = None,
         llm: Any | None = None,
     ) -> None:
+        self.models = llm if isinstance(llm, WebModels) else None
+        self.project_id = ""
+        self.session_writable = True
+        self.compacting: set[str] = set()
         self._runtimes: dict[str, _SessionRuntime] = {}
         self._approval_index: dict[str, str] = {}
 
@@ -95,12 +100,11 @@ class WebAgentService:
             )
 
         self._active_session_id: str | None = None
+        self._min_policy = self.assistant.config.approval
         self._min_approval_rank: int = _APPROVAL_STRICTNESS.get(self.assistant.config.approval, 1)
         self._allow_shell_baseline: bool = bool(self.assistant.config.enable_shell)
 
-        has_persisted_session = bool(
-            self.assistant.session.path is not None and self.assistant.session.path.exists()
-        )
+        has_persisted_session = bool(self.assistant.session.path is not None and self.assistant.session.path.exists())
         if has_persisted_session:
             initial_sid = self.assistant.session.id
             self._active_session_id = initial_sid
@@ -133,7 +137,7 @@ class WebAgentService:
     @property
     def any_running(self) -> bool:
         """是否存在任意会话正在后台执行。"""
-        return any(rt.running for rt in self._runtimes.values())
+        return bool(self.compacting) or any(rt.running for rt in self._runtimes.values())
 
     async def initialize(self) -> None:
         rt = self._get_active_runtime()
@@ -163,11 +167,20 @@ class WebAgentService:
         cfg = self.assistant.config
         active_rt = self._get_active_runtime()
         agent = active_rt.agent if active_rt is not None else self.assistant.agent
+        profile = self.models.current if self.models else None
         return HealthResponse(
+            project_id=self.project_id,
+            writable=not cfg.read_only,
+            session_writable=self.session_writable,
+            model_configured=self.models is None or bool(profile and profile.key),
+            profile={**profile.public(), "testing": profile.id in self.models.probes}
+            if profile and self.models
+            else None,
             workspace=str(self.assistant.workspace),
-            provider=cfg.provider,
-            model=self.assistant.model_name,
+            provider=profile.provider if profile else cfg.provider,
+            model=profile.model if profile else ("" if self.models else self.assistant.model_name),
             approval=cfg.approval,
+            min_approval=self._min_policy,
             enable_shell=cfg.enable_shell,
             max_turns=cfg.max_turns,
             session_id=active_rt.session_id if active_rt is not None else None,
@@ -175,11 +188,7 @@ class WebAgentService:
             tool_count=len(agent.registry.list()),
             providers=sorted(PROVIDER_REGISTRY),
             running_sessions=self.running_session_ids(),
-            pending_approvals=(
-                self.list_pending_approvals(active_rt.session_id)
-                if active_rt is not None
-                else []
-            ),
+            pending_approvals=(self.list_pending_approvals(active_rt.session_id) if active_rt is not None else []),
         )
 
     def list_sessions(self) -> list[SessionSummary]:
@@ -284,9 +293,7 @@ class WebAgentService:
         if patch.approval is not None:
             requested_rank = _APPROVAL_STRICTNESS.get(patch.approval, 1)
             if requested_rank < self._min_approval_rank:
-                raise PermissionError(
-                    f"Cannot relax approval policy to '{patch.approval}' below server baseline."
-                )
+                raise PermissionError(f"Cannot relax approval policy to '{patch.approval}' below server baseline.")
             updates["approval"] = patch.approval
         if patch.max_turns is not None:
             updates["max_turns"] = patch.max_turns
@@ -333,8 +340,13 @@ class WebAgentService:
             return {"status": "ok"}
         rt = self._resolve_runtime_sync(session_id)
         self._ensure_session_idle(rt.session_id)
-        await self._ensure_initialized(rt)
-        await rt.agent.compact(instructions=instructions)
+        self.compacting.add(rt.session_id)
+        try:
+            async with self._model_scope(rt):
+                await self._ensure_initialized(rt)
+                await rt.agent.compact(instructions=instructions)
+        finally:
+            self.compacting.discard(rt.session_id)
         return {"status": "ok"}
 
     def abort(self, session_id: str | None = None) -> dict[str, Any]:
@@ -348,9 +360,7 @@ class WebAgentService:
             return {"status": "ok", "session_id": sid, "running": rt.running}
         return {"status": "ok", "session_id": sid, "running": False}
 
-    def list_pending_approvals(
-        self, session_id: str | None = None
-    ) -> list[PendingApprovalInfo]:
+    def list_pending_approvals(self, session_id: str | None = None) -> list[PendingApprovalInfo]:
         """返回指定会话（或全部会话）当前等待用户确认的审批请求列表。"""
         runtimes = (
             [self._runtimes[session_id]]
@@ -400,36 +410,40 @@ class WebAgentService:
         )
         return True
 
+    def _model_scope(self, rt: _SessionRuntime) -> Any:
+        if self.models is None:
+            return contextlib.nullcontext()
+        reference = f"{self.assistant.workspace} · {rt.session_id}"
+        return self.models.bind(self.models.capture(reference), reference)
+
     async def start_chat(
-        self, user_message: str, *, session_id: str | None = None
+        self, user_message: str, *, session_id: str | None = None, draft: bool = False
     ) -> _SessionRuntime:
         """在指定会话上启动后台推理任务；若当前处于无会话草稿态则延迟创建并落盘新会话。"""
-        if session_id is None and self._active_session_id is None:
+        if self.models is not None and not self.assistant.config.read_only and self.running_session_ids():
+            raise RunInProgressError("此项目已有任务运行中，请先查看任务或等待结束")
+        if draft or (session_id is None and self._active_session_id is None):
             session = self.assistant.session_store.create()
             rt = self._register_runtime(session)
             self._set_active_runtime(rt)
         else:
             rt = self._resolve_runtime_sync(session_id)
-        if rt.running:
-            raise RunInProgressError(
-                f"An agent turn is already in progress for session '{rt.session_id}'."
-            )
+        if rt.running or rt.session_id in self.compacting:
+            raise RunInProgressError(f"An agent turn is already in progress for session '{rt.session_id}'.")
+        scope = self._model_scope(rt)
         rt.running = True
-        try:
-            await self._ensure_initialized(rt)
-        except Exception:
-            rt.running = False
-            raise
         rt.seq = 0
         rt.last_persisted_seq = 0
         rt.events = []
 
         async def _producer() -> None:
             try:
-                async for event in rt.agent.prompt_stream(user_message):
-                    payload = serialize_agent_event(event)
-                    if payload is not None:
-                        self._publish(rt, payload)
+                async with scope:
+                    await self._ensure_initialized(rt)
+                    async for event in rt.agent.prompt_stream(user_message):
+                        payload = serialize_agent_event(event)
+                        if payload is not None:
+                            self._publish(rt, payload)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -438,7 +452,7 @@ class WebAgentService:
                     {
                         "type": "error",
                         "timestamp": time.time(),
-                        "data": {"message": str(exc)},
+                        "data": {"message": "任务执行失败，请检查模型配置和工作区权限" if self.models else str(exc)},
                     },
                 )
             finally:
@@ -450,9 +464,7 @@ class WebAgentService:
         rt.run_task = asyncio.create_task(_producer())
         return rt
 
-    async def stream_chat(
-        self, user_message: str, *, session_id: str | None = None
-    ) -> AsyncIterator[dict[str, Any]]:
+    async def stream_chat(self, user_message: str, *, session_id: str | None = None) -> AsyncIterator[dict[str, Any]]:
         """启动对话并订阅实时事件流；客户端断开时仅退订，不会强制杀死后台运行中的会话。"""
         rt = await self.start_chat(user_message, session_id=session_id)
         async for item in self.subscribe_session(rt.session_id, after_seq=0):
@@ -516,10 +528,7 @@ class WebAgentService:
             (
                 rt
                 for sid, rt in self._runtimes.items()
-                if sid != self._active_session_id
-                and not rt.running
-                and not rt.subscribers
-                and not rt.pending_approvals
+                if sid != self._active_session_id and not rt.running and not rt.subscribers and not rt.pending_approvals
             ),
             key=lambda rt: rt.last_accessed,
         )
@@ -571,7 +580,7 @@ class WebAgentService:
             rt.initialized = True
 
     def _ensure_session_idle(self, session_id: str) -> None:
-        if self.is_session_running(session_id):
+        if self.is_session_running(session_id) or session_id in self.compacting:
             raise RunInProgressError(
                 f"Session '{session_id}' has an active turn running. Abort it before modifying session state."
             )
@@ -582,6 +591,7 @@ class WebAgentService:
             rt.last_persisted_seq = rt.seq
         enriched = {
             **event,
+            "project_id": self.project_id,
             "seq": rt.seq,
             "session_id": rt.session_id,
         }

@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 
 from core.agent import Agent
-from tests.core.fakes import FakeLLM
 from core.context import SUMMARY_MESSAGE_PREFIX, ContextManager
 from core.ecosystem import AgentEcosystem
 from core.events import ToolExecutionEnd
@@ -27,6 +26,7 @@ from llm.client import LLM
 from llm.config import Config
 from llm.credentials import CredentialManager
 from llm.models import Message, Response, ToolCall
+from tests.core.fakes import FakeLLM
 
 
 def test_hook_rewrite_cannot_bypass_subsequent_security_block() -> None:
@@ -146,7 +146,7 @@ def test_context_manager_set_budget_updates_default_keep_recent_and_anchors_tail
         covered_count=10,  # 故意设成大于实际列表长度的偏移下标
         retained_tail=[tail_msg.model_dump()],
     )
-    view = ctx._build_cached_view([Message(role="system", content="sys"), tail_msg, new_msg])
+    view = asyncio.run(ctx.prepare([Message(role="system", content="sys"), tail_msg, new_msg]))
     assert [m.content for m in view] == [
         "sys",
         SUMMARY_MESSAGE_PREFIX + "old summary",
@@ -250,9 +250,10 @@ def test_extension_manager_ahandle_command_supports_async(tmp_path: Path) -> Non
 
 def test_context_cached_view_does_not_drop_history_on_repeated_short_message() -> None:
     ctx = ContextManager(budget=10_000, llm=FakeLLM([]))
-    ctx._summary = "earlier summary"
-    ctx._covered_count = 2
-    ctx._retained_tail = [Message(role="user", content="ok").model_dump()]
+    ctx.restore_cache(
+        summary="earlier summary", covered_count=2,
+        retained_tail=[Message(role="user", content="ok").model_dump()],
+    )
 
     messages = [
         Message(role="system", content="sys"),
@@ -261,7 +262,7 @@ def test_context_cached_view_does_not_drop_history_on_repeated_short_message() -
         Message(role="assistant", content="important intermediate answer"),
         Message(role="user", content="ok"),
     ]
-    view = ctx._build_cached_view(messages)
+    view = asyncio.run(ctx.prepare(messages))
     contents = [m.content for m in view]
     assert "important intermediate answer" in contents
     assert contents.count("ok") == 2
@@ -320,6 +321,7 @@ def test_web_service_config_cannot_relax_startup_security_baseline(tmp_path: Pat
 
 def test_auth_manager_concurrent_refresh_reuses_rotated_credential(tmp_path: Path) -> None:
     import time
+
     from llm.auth import AuthManager
 
     manager = AuthManager(tmp_path / "auth.json")

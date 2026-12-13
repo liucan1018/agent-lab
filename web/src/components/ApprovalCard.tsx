@@ -2,11 +2,12 @@ import React from "react";
 import type { PendingApproval } from "../types/protocol";
 
 interface ApprovalCardProps {
+  workspace?: string;
   approval: PendingApproval;
   onDecide: (approvalId: string, approved: boolean) => void;
 }
 
-export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onDecide }) => {
+export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onDecide, workspace }) => {
   return (
     <div className="approval-card">
       <div className="approval-header">
@@ -19,6 +20,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onDecide }
           <code>{approval.tool_name}</code>
         </div>
       </div>
+      <p className="approval-origin">{workspace} · 会话 {approval.session_id}</p>
       <pre className="approval-args">{JSON.stringify(approval.args, null, 2)}</pre>
       <div className="approval-actions">
         <button

@@ -5,7 +5,7 @@ import pytest
 from core.agent import Agent
 from core.context import ContextManager
 from core.events import AgentEnd
-from core.hooks import AgentStartHook, HookResult, ToolCallHook, ToolResultHook
+from core.hooks import AgentStartHook, HookResult, ToolCallHook, ToolResultHook, UserInputHook
 from core.session import Session
 from core.subagent_tasks import SubagentTaskManager, SubagentTaskStatus
 from core.subagents import SubagentManager
@@ -36,6 +36,27 @@ def counter_tool(executions):
         return len(executions)
 
     return count
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("hook", [UserInputHook, AgentStartHook])
+async def test_blocked_run_releases_agent_before_returning(tmp_path, hook):
+    def block(_event):
+        return HookResult(block=True, reason="paused")
+
+    llm = FakeLLM([response("done")])
+    agent = make_agent(tmp_path, llm, hooks=[(hook, block)])
+    events = []
+    agent.subscribe(events.append)
+    assert await agent.run("blocked") == "(blocked: paused)"
+    assert not agent.is_running
+    assert len(events) == 1 and isinstance(events[0], AgentEnd)
+    assert events[0].iterations == 0
+    assert not llm.calls
+    assert not agent.session.get_full_history_messages()
+
+    agent.hooks.unregister(hook, block)
+    assert await agent.run("retry") == "done"
 
 
 @pytest.mark.anyio

@@ -188,14 +188,15 @@ class Session:
 
         meta = dict(getattr(first_entry, "metadata", {}) or {})
         snapshot_entries = meta.get("snapshot_entries")
-        has_snapshot_count = isinstance(snapshot_entries, int) and snapshot_entries >= 0
+        if not isinstance(snapshot_entries, int) or snapshot_entries < 0:
+            snapshot_entries = None
 
         tree = SessionTree()
         saw_leaf_entry = False
         replayed_compaction_floor: str | None = None
         for offset, line in enumerate(tree_lines):
             idx = offset + 2
-            if has_snapshot_count and offset == snapshot_entries:
+            if offset == snapshot_entries:
                 cur = meta.get("current_id")
                 if isinstance(cur, str) and cur in tree.entries:
                     tree.current_id = cur
@@ -232,13 +233,13 @@ class Session:
                     meta["title"] = sub_name
 
         appended_after_snapshot = (
-            has_snapshot_count and len(tree_lines) > snapshot_entries
+            snapshot_entries is not None and len(tree_lines) > snapshot_entries
         ) or saw_leaf_entry
 
         # 快照尾部恰好等于 snapshot_entries 或旧版无 snapshot_entries 的全量快照文件：
         # 以首行 metadata["current_id"] 恢复当前分支指针。
-        if (has_snapshot_count and len(tree_lines) <= snapshot_entries) or (
-            not has_snapshot_count and not saw_leaf_entry
+        if (snapshot_entries is not None and len(tree_lines) <= snapshot_entries) or (
+            snapshot_entries is None and not saw_leaf_entry
         ):
             cur = meta.get("current_id")
             if isinstance(cur, str) and cur in tree.entries:
@@ -294,9 +295,9 @@ class Session:
         has_hydrated = False
         hydrated_blocks = []
         for part in message.content:
-            if part["type"] == "image" and part.get("asset_path"):
-                hydrated = dict(part)
-                asset_path = hydrated.pop("asset_path")
+            if part["type"] == "image" and (asset_path := part.get("asset_path")):
+                hydrated = part.copy()
+                del hydrated["asset_path"]
                 if not hydrated.get("data"):
                     from .assets import load_image_asset
 
@@ -360,30 +361,25 @@ class Session:
 
     def get_latest_compaction_cache(self) -> dict | None:
         """当前分支上最新一条 CompactionEntry → {summary, covered_count, retained_tail}；无则 None。"""
-        current_path_ids = {e.id for e in self.tree.get_current_path()}
-        cache_entries = [
-            e
-            for e in self.tree.entries.values()
-            if (isinstance(e, CompactionEntry) or getattr(e, "type", None) == "compaction")
-            and (e.parent_id is None or e.parent_id in current_path_ids)
-        ]
-        if not cache_entries:
-            return None
-        latest = max(
-            cache_entries, key=lambda e: len(self.tree.get_path_to_entry(e.id))
+        # 同一节点可能多次手动压缩。按追加顺序保留最后一条，再从当前叶子向根查找。
+        by_parent = {
+            entry.parent_id: entry
+            for entry in self.tree.entries.values()
+            if isinstance(entry, CompactionEntry)
+        }
+        latest = next(
+            (by_parent[e.id] for e in reversed(self.tree.get_current_path()) if e.id in by_parent),
+            by_parent.get(None),
         )
-        md = getattr(latest, "metadata", {}) or {}
+        if latest is None:
+            return None
+        md = latest.metadata
         try:
             covered_count = int(md.get("covered_count", 0))
         except (ValueError, TypeError):
             covered_count = 0
-        summary_text = (
-            latest.summary
-            if isinstance(latest, CompactionEntry)
-            else getattr(latest, "summary", "")
-        )
         return {
-            "summary": summary_text,
+            "summary": latest.summary,
             "covered_count": covered_count,
             "retained_tail": [
                 self._hydrate_message_images(Message.model_validate(message)).model_dump()
@@ -526,7 +522,7 @@ class Session:
         info_entry = SessionInfoEntry(
             id=self.id,
             cwd=self.cwd,
-            title=name_val,
+            name=name_val,
             created_at=created_at_val,
             metadata=meta,
         )

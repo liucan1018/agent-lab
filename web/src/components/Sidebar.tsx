@@ -1,96 +1,122 @@
-import React, { useMemo, useState } from "react";
+﻿import { useEffect, useState } from "react";
+import { requestJson } from "../api/client";
+import type { ProjectList } from "../types/workbench";
+import {
+  Blocks,
+  FolderOpen,
+  Cpu,
+  Keyboard,
+  Library,
+  PanelLeftClose,
+  Plus,
+  Search,
+  Settings2,
+  Wrench,
+} from "lucide-react";
 import { getRegisteredPanels } from "../registry";
 import type { AgentStore } from "../store/useAgentStore";
 
 interface SidebarProps {
-  open: boolean;
   store: AgentStore;
   onClose: () => void;
+  onNavigate: (id: string) => void;
+  onSelect: () => void;
+  onNew: () => void;
 }
 
-function getWorkspaceBasename(path?: string): string {
-  if (!path) return "未连接工作区";
-  const normalized = path.replace(/[\\/]+$/, "");
-  const parts = normalized.split(/[\\/]/);
-  return parts[parts.length - 1] || normalized;
-}
-
-export const Sidebar: React.FC<SidebarProps> = ({ open, store, onClose }) => {
-  const panels = useMemo(() => getRegisteredPanels(), []);
-  const [activeId, setActiveId] = useState<string>(() => panels[0]?.id ?? "sessions");
-
-  const activePanel = panels.find((p) => p.id === activeId) ?? panels[0];
-  const PanelComponent = activePanel?.render;
-
+export function Sidebar({ store, onClose, onNavigate, onSelect, onNew }: SidebarProps) {
+  const [pending, setPending] = useState("");
+  const id = store.health?.project_id;
+  useEffect(() => {
+    if (!id) return;
+    let active = true;
+    function check() {
+      void requestJson<ProjectList>("/projects")
+        .then((data) => {
+          if (active)
+            setPending(
+              data.projects
+                .filter((p) => p.pending.length)
+                .map((p) => p.name + " 有 " + p.pending.length + " 项待确认")
+                .join(" · "),
+            );
+        })
+        .catch(() => {});
+    }
+    check();
+    const timer = setInterval(check, 3000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [id]);
+  const panels = getRegisteredPanels();
+  const Sessions = panels.find((panel) => panel.id === "sessions")?.render;
   return (
-    <aside className={`sidebar ${open ? "" : "collapsed"}`}>
-      <div className="sidebar-header">
+    <aside className="sidebar" aria-label="工作台导航">
+      <header className="sidebar-header">
         <div className="brand">
-          <span className="brand-mark" aria-hidden="true">
-            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M5 4.5L1.8 8 5 11.5M11 4.5L14.2 8 11 11.5M9.2 3L6.8 13" />
-            </svg>
-          </span>
-          <span>Agent Lab</span>
+          <img src="/mark.svg" alt="" width="30" height="30" />
+          Agent Lab
         </div>
-        <button
-          type="button"
-          className="icon-btn"
-          onClick={onClose}
-          title="收起侧边栏"
-          aria-label="收起侧边栏"
-        >
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-            <rect x="3" y="4" width="18" height="16" rx="3" />
-            <path d="M9 4v16" />
-          </svg>
+        <button className="icon-btn" onClick={onClose} title="收起侧边栏" aria-label="收起侧边栏">
+          <PanelLeftClose />
         </button>
-      </div>
-
-      <div className="sidebar-nav-actions">
-        <button
-          type="button"
-          className="new-thread-btn"
-          onClick={() => {
-            setActiveId("sessions");
-            void store.createSession();
-          }}
-        >
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M12 20h9" />
-            <path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z" />
-          </svg>
+      </header>
+      <nav className="nav-list">
+        <button className="nav-row new-chat" onClick={onNew} disabled={store.isLoading}>
+          <Plus />
           <span>新对话</span>
+          <kbd>Alt N</kbd>
         </button>
-      </div>
-
-      <div className="sidebar-tabs" role="tablist">
-        {panels.map((panel) => (
-          <button
-            key={panel.id}
-            type="button"
-            role="tab"
-            aria-selected={panel.id === activePanel?.id}
-            className={`sidebar-tab ${panel.id === activePanel?.id ? "active" : ""}`}
-            onClick={() => setActiveId(panel.id)}
-          >
-            {panel.label}
+        <button className="nav-row" onClick={() => onNavigate("projects")}>
+          <FolderOpen />
+          <span>项目管理</span>
+        </button>
+        {pending && (
+          <button className="pending-project" onClick={() => onNavigate("projects")}>
+            {pending}
           </button>
-        ))}
-      </div>
-
-      <div className="sidebar-body">
-        {PanelComponent ? <PanelComponent store={store} /> : null}
-      </div>
-
-      <div className="sidebar-footer" title={store.health?.workspace || ""}>
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
-          <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-        </svg>
-        <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-          {getWorkspaceBasename(store.health?.workspace)}
-        </span>
-      </div>
+        )}
+        <button className="nav-row" onClick={() => onNavigate("models")}>
+          <Cpu />
+          <span>模型配置</span>
+        </button>
+        <button className="nav-row" onClick={() => onNavigate("search")}>
+          <Search />
+          <span>搜索会话</span>
+          <kbd>{navigator.platform.includes("Mac") ? "⌘ K" : "Ctrl K"}</kbd>
+        </button>
+        <button className="nav-row" onClick={() => onNavigate("prompts")}>
+          <Library />
+          <span>提示词库</span>
+        </button>
+        {panels
+          .filter((p) => p.id !== "sessions" && p.id !== "settings")
+          .map((panel) => (
+            <button key={panel.id} className="nav-row" onClick={() => onNavigate(panel.id)}>
+              {panel.id === "tools" ? <Wrench /> : <Blocks />}
+              <span>{panel.label}</span>
+              {panel.id === "tools" && <small>{store.tools.length}</small>}
+            </button>
+          ))}
+      </nav>
+      <div className="recent-label">最近会话</div>
+      <div className="sidebar-history">{Sessions && <Sessions store={store} onSelect={onSelect} />}</div>
+      <footer className="sidebar-footer">
+        <button className="nav-row" onClick={() => onNavigate("settings")}>
+          <Settings2 />
+          设置
+        </button>
+        <button
+          className="icon-btn"
+          onClick={() => onNavigate("keys")}
+          title="键盘快捷键"
+          aria-label="键盘快捷键"
+        >
+          <Keyboard />
+        </button>
+      </footer>
     </aside>
   );
-};
+}

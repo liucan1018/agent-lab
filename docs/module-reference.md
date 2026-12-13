@@ -142,7 +142,7 @@ Agent(
 
 主要方法：
 - `async prompt_stream(user_input: MessageContent) -> AsyncIterator[Event]`：主事件流入口（内置 `is_running` 并发防重入守卫）。
-- `async run(user_input: MessageContent) -> str | None`：获取最终回复文本。
+- `async run(user_input: MessageContent) -> str | None` 消费完整事件流，等本轮清理结束后再返回或抛错。被钩子阻断后可以立即发起下一轮请求。
 - `steer(message)` / `follow_up(message)` / `clear_queue()`：控制轮间插话与宏任务接力队列。
 - `abort()`：取消当前运行、清空队列并终止所有后台进程。
 - `subscribe(listener) -> Callable[[], None]`：注册只读事件订阅器，返回取消订阅函数。
@@ -212,6 +212,22 @@ Agent(
   - 会话目录：`.agent-lab/sessions/`（同步兼容读取 `.my_agent_core/sessions/`）。
   - 生态默认目录：`.agents/plugins`、`.agents/skills`、`.agents/agents`。
 
+### 2.7 上下文管理（`core.context`）
+
+应用通过 `agent.context_manager` 访问当前管理器。直接集成或实现评测策略时，公共导入路径仍为 `from core.context import ContextManager, estimate_tokens`。
+
+| 接口 | 行为 |
+| --- | --- |
+| `ContextManager(llm=..., budget=100_000, keep_recent_tokens=None, results_dir=None, tool_output_max_chars=20_000)` | 所有参数均按名称传入。独立使用时默认不写工具文件。Agent 会按会话设置 `results_dir` |
+| `await ctx.prepare(messages)` | 返回供本轮模型使用的新列表，可复用缓存。自动压缩失败时返回本次已构造的视图，保留可用的预览 |
+| `ctx.record_usage(usage)` / `ctx.context_tokens` | 校准后续估算。读数优先使用最近视图的估算值，还没有视图时返回最近的实际输入用量 |
+| `ctx.set_budget(budget)` | 重算 80% 触发阈值。仅当构造时未显式指定近期窗口时，同步调整 `keep_recent_tokens` |
+| `await ctx.compact(messages, instructions=None)` / `await ctx.force_compact(messages, instructions=None)` | 忽略触发阈值，从原始历史重做摘要。生成失败时返回传入历史的副本，保留上次有效缓存 |
+| `ctx.restore_cache(summary=..., covered_count=..., retained_tail=...)` | 恢复已有快照，不触发新压缩事件 |
+| `ctx.reset()` | 清空摘要、用量校准和待写入信息，保留预算配置 |
+
+需要将手动摘要写入会话时，请用 `await agent.compact(instructions)`。成功后，订阅者会收到一次 `ContextCompacted`。其中 `tokens_before` 是完整历史的估算值，`tokens_after` 是包含新摘要的视图估算值，`summarized_count` 仅统计本次交给摘要模型的消息数。直接操作 `ContextManager` 时，调用方需在下次构建视图前读取 `pending_compaction`。
+
 ---
 
 ## 3. 产品层（`agent_lab` / `web`）与 `eval` 模块
@@ -219,6 +235,9 @@ Agent(
 - **`agent_lab.cli`（`uv run agent-lab`）**：交互式编码助手 CLI，支持单次执行与 REPL 模式、非阻塞输入与审批、优雅 `Ctrl+C` 中止、斜杠命令（`/help`, `/tools`, `/skills`, `/skill`, `/sessions`, `/resume`, `/new`, `/clear`, `/compact`, `/exit`）与 `--extension-dir`。
 - **`agent_lab.tools` 与 `agent_lab.approval`**：内置工作区隔离工具集（`ls`, `find`, `grep`, `read_file`, `write_file`, `edit_file`, `bash`），采用目录层级剪枝、原子写回、严格 UTF-8/CRLF 保护与有界输出捕获；审批门禁支持 `auto` / `safe` / `ask` 三种策略（且子代理自动继承父 Agent 的 `ToolCallHook` / `ToolResultHook`）。
 - **`agent_lab.web`（`uv run agent-lab-web`）与 `web/` 前端**：
+  - v0.2 支持无密钥启动。使用 `GET/POST /api/models` 查询与保存配置，`POST /api/models/{id}/select` 选择，`POST/DELETE /api/models/{id}/test` 测试与取消，`DELETE /api/models/{id}` 删除。上述含 ID 的接口需要 `version` 查询参数。未配置时聊天与摘要返回 409。
+  - `GET /api/projects` 读取授权根和最近列表。先用 `POST /api/projects/inspect` 校验路径，再用 `POST /api/projects/open` 传入 `path` 与 `expected_id`，可选 `replace_id` 重新定位。响应包含 health、sessions、history 和 tools。使用 `PATCH/DELETE /api/projects/{id}` 固定或移除快捷入口。
+  - 项目内 API 用 `X-Project-Id` 指明工作区，省略时始终访问启动项目。聊天传入 `session_id` 或 `draft: true`，可附带 `model_version` 校验目标。Web 默认审批为 `ask`，CLI 保持原策略。配置目录为 `~/.agent-lab/web/<启动项目ID>/`。
   - `WebAgentService` 按 `session_id` 隔离运行态并支持空闲运行时 LRU 淘汰；SSE 帧附带递增 `id: <seq>`，客户端断线不误杀后台运行任务。
   - 核心 REST/SSE 端点：`GET /api/health`、`GET/POST /api/sessions`、`GET /api/sessions/{id}/messages`（返回 `event_seq` 水位线供无重复重连）、`GET /api/sessions/{id}/events`（支持 `Last-Event-ID` / `after_seq` 续传）、`POST /api/chat/stream`、`POST /api/chat/abort`、`GET /api/approvals`、`POST /api/approvals/{approval_id}`、`PATCH /api/config`。
   - 支持可选鉴权（`--auth-token` / `AGENT_LAB_WEB_TOKEN`，校验 `Authorization: Bearer` 或 `X-API-Token`）与 SPA 路径穿越防护。
