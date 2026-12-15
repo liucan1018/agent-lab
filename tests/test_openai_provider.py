@@ -7,8 +7,16 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from llm.config import Config
 from llm.events import RefusalDeltaEvent, StreamDoneEvent
-from llm.models import Message, ToolCall, TurnOutcome
+from llm.models import Message, ToolCall, ToolCallDelta, TurnOutcome
 from llm.providers.openai import OpenAIProvider, _message_to_wire, _usage
+from llm.stream import StreamAccumulator
+
+
+def aggregate(chunks):
+    acc = StreamAccumulator(model="requested")
+    for part in chunks:
+        acc.feed(part)
+    return acc.finish_response()
 
 
 def usage():
@@ -92,8 +100,8 @@ class ProviderTests(unittest.TestCase):
         full = provider.chat(self.messages, model="m")
         chunks = list(provider.stream(self.messages, model="m"))
         self.assertEqual([c.metadata["refusal"] for c in chunks[:-1]], ["Not ", "available"])
-        self.assertEqual(chunks[-1].outcome, TurnOutcome.REFUSAL)
-        for response in (full, chunks[-1].response):
+        self.assertEqual(chunks[-1].finish_reason, "stop")
+        for response in (full, aggregate(chunks)):
             self.assertEqual(response.content, "")
             self.assertEqual(response.refusal, "Not available")
             self.assertEqual(response.finish_reason, "stop")
@@ -149,8 +157,9 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual([(c.content, c.metadata) for c in result[:-1]], [
             ("", {"reasoning_content": "first "}), ("answer", {"reasoning_content": "second"}),
         ])
-        self.assertEqual(result[-1].response.reasoning_content, "first second")
-        self.assertEqual(result[-1].response.content, "answer")
+        response = aggregate(result)
+        self.assertEqual(response.reasoning_content, "first second")
+        self.assertEqual(response.content, "answer")
 
     def test_async_reasoning_stream(self):
         async def run():
@@ -159,7 +168,10 @@ class ProviderTests(unittest.TestCase):
             provider = OpenAIProvider(Config(), async_client=client)
             result = [item async for item in provider.achat_stream(self.messages, model="m")]
             self.assertEqual(result[0].metadata, {"reasoning_content": "thinking"})
-            self.assertEqual(result[-1].response.reasoning_content, "thinking")
+            self.assertEqual(len(result), 2)
+            self.assertEqual(result[-1].content, "done")
+            self.assertEqual(result[-1].finish_reason, "stop")
+            self.assertEqual(aggregate(result).reasoning_content, "thinking")
             self.assertTrue(stream.closed)
         coroutine = run()
         with self.assertRaises(StopIteration):
@@ -185,14 +197,24 @@ class ProviderTests(unittest.TestCase):
                 chunk(content="there", calls=[call_fragment(0, args='"北京"}')]),
                 chunk(finish="tool_calls"), chunk(choices=False, usage_value=usage())]
 
-    def test_sync_stream_accumulates_and_closes(self):
+    def test_sync_stream_forwards_mixed_deltas_and_late_usage_then_closes(self):
         stream = SyncStream(self.chunks())
         create = Mock(return_value=stream)
         self.provider._sync_client = NS(chat=NS(completions=NS(create=create)))
         result = list(self.provider.stream(self.messages, model="requested"))
-        self.assertEqual([part.content for part in result], ["Hi ", "there", ""])
-        self.assertEqual(result[-1].response.content, "Hi there")
-        self.assertEqual(result[-1].tool_calls[0].args, {"city": "北京"})
+        self.assertEqual([part.content for part in result], ["Hi ", "there", "", ""])
+        self.assertTrue(all(part.response is None and part.tool_calls is None for part in result))
+        self.assertEqual(result[0].tool_call_deltas, [
+            ToolCallDelta(index=0, id="call1", name="weather", arguments='{"city":')
+        ])
+        self.assertEqual(result[1].tool_call_deltas, [ToolCallDelta(index=0, arguments='"北京"}')])
+        self.assertEqual(result[2].finish_reason, "tool_calls")
+        self.assertIsNone(result[3].finish_reason)
+        response = aggregate(result)
+        self.assertEqual(response.model, "returned-model")
+        self.assertEqual(response.content, "Hi there")
+        self.assertEqual(response.tool_calls[0].args, {"city": "北京"})
+        self.assertEqual(response.usage, result[-1].usage)
         self.assertEqual(result[-1].usage["total_tokens"], 5)
         self.assertTrue(stream.closed)
         self.assertEqual(create.call_args.kwargs["stream_options"], {"include_usage": True})
@@ -206,7 +228,11 @@ class ProviderTests(unittest.TestCase):
         self.assertTrue(stream.closed)
         stream = SyncStream([chunk(calls=[call_fragment(0, id="1", name="f", args="{")]), chunk(finish="tool_calls")])
         self.provider._sync_client.chat.completions.create.return_value = stream
-        self.assertIsNotNone(list(self.provider.stream(self.messages, model="m"))[-1].tool_calls[0].error)
+        parts = self.provider.stream(self.messages, model="m")
+        first = next(parts)
+        self.assertEqual(first.tool_call_deltas[0].arguments, "{")
+        self.assertFalse(stream.closed)
+        self.assertIsNotNone(aggregate([first, *parts]).tool_calls[0].error)
 
     def test_invalid_tool_arguments_can_be_replayed_with_error_result(self):
         raw = '{"city":'
@@ -230,9 +256,10 @@ class ProviderTests(unittest.TestCase):
                              chunk(finish="length")])
         self.provider._sync_client = NS(chat=NS(completions=NS(create=Mock(return_value=stream))))
         result = list(self.provider.stream(self.messages, model="m"))
-        self.assertEqual(result[-1].response.content, "partial")
-        self.assertEqual(result[-1].response.outcome, TurnOutcome.LENGTH)
-        self.assertIsNone(result[-1].response.tool_calls)
+        response = aggregate(result)
+        self.assertEqual(response.content, "partial")
+        self.assertEqual(response.outcome, TurnOutcome.LENGTH)
+        self.assertIsNone(response.tool_calls)
         self.assertTrue(stream.closed)
 
     def test_async_chat_and_stream(self):
@@ -245,11 +272,12 @@ class ProviderTests(unittest.TestCase):
             response = await self.provider.achat(self.messages, model="m")
             self.assertEqual(response.content, "answer")
             result = [part async for part in self.provider.achat_stream(self.messages, model="m")]
-            self.assertEqual(result[-1].response.content, "Hi there")
-            self.assertEqual(result[-1].tool_calls[0].args, {"city": "北京"})
+            self.assertEqual(result[1].tool_call_deltas[0].arguments, '"北京"}')
+            response = aggregate(result)
+            self.assertEqual(response.content, "Hi there")
+            self.assertEqual(response.tool_calls[0].args, {"city": "北京"})
             self.assertTrue(stream.closed)
-        # The mocked SDK never suspends, so this also works in restricted
-        # environments that cannot create the sockets used by an event loop.
+        # 模拟客户端不会挂起，可直接驱动协程，避免事件循环在受限环境中创建套接字。
         coroutine = run()
         with self.assertRaises(StopIteration):
             coroutine.send(None)

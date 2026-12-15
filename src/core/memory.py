@@ -1,8 +1,4 @@
-"""MemoryStore - 条目化长期记忆存储与 System Prompt 冻结快照管理。
-
-采用 Markdown 文件（MEMORY.md / USER.md）持久化存储，支持 `\\n§\\n` 条目分隔、
-utf-8-sig 编码容错、唯原子串定位增删改、字符上限约束与原子落盘。
-"""
+"""以 Markdown 条目保存长期记忆，系统提示使用加载时的快照。"""
 
 from __future__ import annotations
 
@@ -25,7 +21,7 @@ USER_CHAR_LIMIT = 1375
 
 
 class MemoryStore:
-    """管理 MEMORY.md 与 USER.md 的持久化记忆存储仓储（支持 Frozen Snapshot 与原子落盘）。"""
+    """管理 MEMORY.md 和 USER.md，写入条目后保留当前提示快照，直到重新加载。"""
 
     def __init__(
         self,
@@ -64,7 +60,7 @@ class MemoryStore:
         return entries
 
     def load_from_disk(self) -> None:
-        """从磁盘读取 MEMORY.md 和 USER.md，解析并冻结 System Prompt 快照。"""
+        """读取两份记忆文件并更新系统提示快照。"""
         with self._lock():
             for target in self.files:
                 entries = self._read_target_unlocked(target)
@@ -72,13 +68,13 @@ class MemoryStore:
                 self._snapshot[target] = ENTRY_DELIMITER.join(entries) if entries else ""
 
     def _sync_target_unlocked(self, target: str) -> None:
-        """在持锁状态下同步磁盘最新条目，防止跨进程读-改-写覆盖（不改动冻结的 _snapshot）。"""
+        """持锁后重读磁盘，避免覆盖其他进程刚写入的条目。当前快照保持不变。"""
         path = self.mem_dir / self.files[target]
         if path.exists():
             self._entries[target] = self._read_target_unlocked(target)
 
     def _atomic_save_unlocked(self, target: str) -> None:
-        """在已持锁状态下将指定 target 的 entries 原子写入对应文件（含 Windows 瞬态锁重试）。"""
+        """调用方持锁时原子写入指定文件，遇到 Windows 临时占用时重试。"""
         path = self.mem_dir / self.files[target]
         text = ENTRY_DELIMITER.join(self._entries[target])
         tmp_fd, tmp_path = tempfile.mkstemp(
@@ -108,12 +104,12 @@ class MemoryStore:
             raise
 
     def _atomic_save(self, target: str) -> None:
-        """将指定 target 的 entries 原子写入对应文件。"""
+        """持锁保存指定的记忆文件。"""
         with self._lock():
             self._atomic_save_unlocked(target)
 
     def add(self, target: str, content: str) -> str:
-        """追加一条记忆条目并落盘（锁内读-改-写，防止跨进程覆盖）。"""
+        """持锁追加记忆并写回文件。"""
         if target not in self.files:
             return f"Invalid target '{target}'. Must be 'memory' or 'user'."
         text = content.strip()
@@ -142,7 +138,7 @@ class MemoryStore:
             return f"Added to {target} ({len(full_text)}/{limit} chars used)."
 
     def replace(self, target: str, old_text: str, new_content: str) -> str:
-        """根据 old_text 唯原子串匹配定位替换条目（锁内读-改-写，防止跨进程覆盖）。"""
+        """仅当 old_text 能唯一定位一条记忆时才替换。"""
         if target not in self.files:
             return f"Invalid target '{target}'. Must be 'memory' or 'user'."
         old_needle = old_text.strip()
@@ -183,7 +179,7 @@ class MemoryStore:
             return f"Replaced in {target} ({len(full_text)}/{limit} chars used)."
 
     def remove(self, target: str, old_text: str) -> str:
-        """根据 old_text 唯原子串匹配定位删除条目（锁内读-改-写，防止跨进程覆盖）。"""
+        """仅当 old_text 能唯一定位一条记忆时才删除。"""
         if target not in self.files:
             return f"Invalid target '{target}'. Must be 'memory' or 'user'."
         old_needle = old_text.strip()
@@ -213,12 +209,12 @@ class MemoryStore:
             return f"Removed from {target} ({curr_len}/{limit} chars used)."
 
     def format_for_system_prompt(self, target: str) -> str | None:
-        """获取冻结的快照字符串（返回 None 代表无内容）。"""
+        """返回当前快照，没有内容时返回 None。"""
         snapshot = self._snapshot.get(target, "")
         return snapshot if snapshot else None
 
     def format_all_for_system_prompt(self) -> str | None:
-        """将冻结的快照格式化为注入 System Prompt 的 XML 块。"""
+        """将快照格式化为系统提示中的 XML 片段。"""
         blocks = []
         mem = self.format_for_system_prompt("memory")
         if mem:
@@ -240,7 +236,7 @@ class MemoryStore:
 
 
 def make_memory_tool(store: MemoryStore) -> Tool:
-    """生成受控的 memory 工具，供 Agent 维护长期记忆（add/replace/remove）。"""
+    """创建可新增、替换和删除长期记忆的工具。"""
 
     @tool(
         name="memory",

@@ -1,8 +1,4 @@
-"""skill 机制：数据模型 + 仓储发现 + 格式化（pig-mono 式三件套，模型侧无 read 工具）。
-
-SkillManager 为 Repository 形态：持有 dict 状态，构造即发现，查询/格式化全部
-收编为实例方法（对应 pig-mono 的 SkillManager 类；模块级函数版本见历史）。
-"""
+"""发现工作区技能，生成供模型选择的清单和显式调用时使用的正文。"""
 
 from __future__ import annotations
 
@@ -17,17 +13,16 @@ import yaml
 
 @dataclass(frozen=True)
 class Skill:
-    """一个技能：name 来自目录名，description 来自 frontmatter，content 是正文。"""
+    """技能名称优先取自 YAML 文件头，缺省时使用目录名。"""
 
     name: str
     description: str
-    content: str  # frontmatter 之下的正文
-    file_path: Path  # 调试用；不暴露给模型
+    content: str
+    file_path: Path  # 显式调用时写入技能标签的来源路径。
 
 
 def parse_frontmatter_raw(text: str) -> tuple[dict[str, object], str]:
-    """首部 --- 换行 YAML 换行 --- → (原始类型字段 dict, body)。无 frontmatter → ({}, 全文)。
-    用 yaml.safe_load；坏 YAML → 降级 ({}, 全文)，不抛不告警。"""
+    """解析 YAML 文件头并保留字段类型。缺少文件头或解析失败时，将全文作为正文返回。"""
     normalized = text.replace("\r\n", "\n")
     header = "---\n"
     if not normalized.startswith(header):
@@ -51,7 +46,7 @@ def parse_frontmatter_raw(text: str) -> tuple[dict[str, object], str]:
 
 
 def parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
-    """首部 --- 换行 YAML 换行 --- → (字符串字段 dict, body)。跳过值为 None 的字段。"""
+    """将文件头字段转为字符串，略过值为 None 的字段。"""
     raw, body = parse_frontmatter_raw(text)
     if not raw:
         return {}, body
@@ -59,20 +54,14 @@ def parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
 
 
 class SkillManager:
-    """skill 仓储（Repository）：发现 + 按名索引 + 清单/调用文本生成。
-
-    发现规则（pig-mono 同款）：只扫每个来源目录的一层子目录，认 <name>/SKILL.md；
-    name 优先取 frontmatter name，缺省回退目录名。缺 description → 跳过该 skill。
-    隐藏目录（. 开头）跳过。目录不存在 → 静默跳过。容错全静默，不抛不告警。
-    """
+    """按名称索引技能，忽略隐藏子目录和缺少描述的技能。"""
 
     def __init__(
         self,
         dirs: Sequence[str | Path] | None = None,
         extra_dirs: Sequence[str | Path] | None = None,
     ):
-        """构造即发现：None → 探测 <cwd>/.agents/skills（不存在 → 空，静默）；
-        [] → 显式禁用；非空 list → 只扫这些目录。extra_dirs 追加额外发现目录（如 Plugin 解构技能目录）。"""
+        """默认扫描 .agents/skills，空列表禁用默认扫描。额外目录始终追加到扫描范围。"""
         self.skills: dict[str, Skill] = {}
         if dirs is None:
             dirs = [Path.cwd() / ".agents" / "skills"]
@@ -83,17 +72,15 @@ class SkillManager:
                 self._discover_dir(Path(root))
 
     def _discover_dir(self, root: Path) -> None:
-        """扫单一来源目录的一层子目录（认 <name>/SKILL.md，或根级 SKILL.md 单技能简写）。"""
+        """查找根目录及其直接子目录下的 SKILL.md。"""
         if not root.is_dir():
             return
-        # 1. 根级单 SKILL.md 简写支持
         root_skill = root / "SKILL.md"
         if root_skill.is_file():
             skill = self._load_one(root_skill)
             if skill is not None:
                 self.skills[skill.name] = skill
 
-        # 2. 一层子目录 <child>/SKILL.md 扫描
         for child in sorted(root.iterdir()):
             if not child.is_dir() or child.name.startswith("."):
                 continue
@@ -105,7 +92,7 @@ class SkillManager:
                 self.skills[skill.name] = skill
 
     def _load_one(self, path: Path) -> Skill | None:
-        """读单个 SKILL.md → Skill；任何失败/缺 description → None（静默）。"""
+        """文件不可读或缺少描述时跳过该技能。"""
         try:
             text = path.read_text(encoding="utf-8-sig")
         except OSError:
@@ -118,11 +105,10 @@ class SkillManager:
         return Skill(name=name, description=description, content=body, file_path=path)
 
     def get(self, name: str) -> Skill | None:
-        """按名查询（Repository 主查询）。"""
         return self.skills.get(name)
 
     def list(self) -> list[Skill]:
-        """全部 skills，发现顺序。"""
+        """按发现顺序返回技能。"""
         return list(self.skills.values())
 
     def __len__(self) -> int:
@@ -132,8 +118,7 @@ class SkillManager:
         return name in self.skills
 
     def format_prompt(self, names: Sequence[str] | None = None) -> str:
-        """全部（或指定名字子集）skills → XML 清单块；空 → 空串（进 system）。
-        names 给定只格式化这些名字（供 subagent skills 字段取子集）；未知名忽略。"""
+        """生成系统提示中的技能清单。子代理可按名称选取子集，未知名称会被忽略。"""
         skills = (self.skills[n] for n in names if n in self.skills) if names is not None else self.skills.values()
         parts = ["<available_skills>"]
         for s in skills:
@@ -147,8 +132,7 @@ class SkillManager:
         return "\n".join(parts)
 
     def format_invocation(self, name: str, instructions: str = "") -> str:
-        """按名取正文并包装 '<skill name="…" location="…">\\n{content}\\n</skill>'
-        + 可选附言（\\n\\n 衔接）。未知名 → ValueError（列可用名字）。"""
+        """将技能正文和来源路径封装为技能标签，再附上本次指令。未知名称会触发 ValueError。"""
         skill = self.get(name)
         if skill is None:
             available = ", ".join(sorted(self.skills)) or "(none)"

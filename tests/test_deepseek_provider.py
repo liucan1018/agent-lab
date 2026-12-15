@@ -12,8 +12,10 @@ else:
     import httpx
 
 from llm.config import Config
+from llm.events import StreamDoneEvent, ToolCallDeltaEvent, ToolCallDoneEvent
 from llm.models import Message, Response, ToolCall, TurnOutcome
 from llm.providers.deepseek import DeepSeekProvider
+from llm.stream import StreamAccumulator
 
 
 def completion():
@@ -73,7 +75,10 @@ class DeepSeekProviderTests(unittest.TestCase):
                     provider = DeepSeekProvider(Config(), client=client)
                     messages = [Message(role="user", content="hi")]
                     ordinary = provider.chat(messages, model="m")
-                    streamed = list(provider.stream(messages, model="m"))[-1].response
+                    acc = StreamAccumulator(model="m")
+                    for part in provider.stream(messages, model="m"):
+                        acc.feed(part)
+                    streamed = acc.finish_response()
                     for result in (ordinary, streamed):
                         history = messages + [result.to_message(), Message(
                             role="tool", content="ok", metadata={"tool_call_id": "call-1"})]
@@ -160,8 +165,11 @@ class DeepSeekProviderTests(unittest.TestCase):
         self.assertEqual(requests[1][1]["messages"][1]["reasoning_content"], "think")
         self.assertEqual(requests[1][1]["messages"][2]["tool_call_id"], "call-1")
         chunks = list(provider.stream(messages, model="deepseek-flash"))
-        self.assertEqual(chunks[-1].response.reasoning_content, "thinking ")
-        self.assertEqual(chunks[-1].response.tool_calls[0].args, {"city": "北京"})
+        self.assertEqual(chunks[0].metadata["reasoning_content"], "thinking ")
+        self.assertEqual(chunks[1].tool_call_deltas[0].name, "lookup")
+        self.assertEqual(chunks[2].tool_call_deltas[0].arguments, '"北京"}')
+        self.assertIsNone(chunks[-1].response)
+        self.assertEqual(chunks[-1].finish_reason, "tool_calls")
         self.assertEqual(chunks[-1].usage["cache_read_tokens"], 6)
         self.assertEqual(requests[0][0], "https://api.deepseek.com/chat/completions")
         self.assertEqual(requests[0][1]["max_tokens"], 8)
@@ -186,5 +194,12 @@ class DeepSeekAsyncTests(unittest.IsolatedAsyncioTestCase):
         response = await provider.achat(messages, model="deepseek-flash")
         self.assertEqual(response.reasoning_content, "think")
         chunks = [chunk async for chunk in provider.achat_stream(messages, model="deepseek-flash")]
-        self.assertEqual(chunks[-1].response.tool_calls[0].args, {"city": "北京"})
+        self.assertEqual(chunks[1].tool_call_deltas[0].arguments, '{"city":')
+        events = [event async for event in provider.astream_events(messages, model="deepseek-flash")]
+        self.assertEqual([ev.delta for ev in events if isinstance(ev, ToolCallDeltaEvent)], ['{"city":', '"北京"}'])
+        self.assertIsInstance(events[-2], ToolCallDoneEvent)
+        self.assertEqual(events[-2].tool_call.args, {"city": "北京"})
+        self.assertIsInstance(events[-1], StreamDoneEvent)
+        self.assertEqual(events[-1].message.metadata["reasoning_content"], "thinking ")
+        self.assertEqual(events[-1].usage["cache_read_tokens"], 6)
         await provider.aclose()

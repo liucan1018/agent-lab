@@ -1,6 +1,6 @@
 [project]
 name = "agent-lab"
-version = "0.2.0"
+version = "0.4.0"
 description = "Agent Lab: modular Python agent runtime and LLM adapter layer"
 readme = "README.md"
 authors = [

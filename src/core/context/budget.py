@@ -16,7 +16,7 @@ DEFAULT_CONTEXT_BUDGET = 100_000
 
 
 def _chars_of(messages: list[Message]) -> int:
-    """计算消息列表的等效字符数。对纯文本保持原生序列化规模，对图片排除 base64 并赋予合理等效权重。"""
+    """估算序列化后的字符数，图片按等效开销计入，避免直接计算 Base64 长度。"""
     base_chars = len(
         json.dumps(
             [m.model_dump(exclude={"content": {"__all__": {"data"}}}) for m in messages],
@@ -49,7 +49,7 @@ def estimate_tokens(messages: list[Message], ratio: float | None = None) -> int:
 
 
 def _as_token_count(value: Any) -> int:
-    """provider 返回的 token 计数 → 安全 int（None / 非数字 / NaN / Inf 一律 0）。"""
+    """将供应商返回的用量转为整数，缺失或无效时按零处理。"""
     try:
         return int(value)
     except (TypeError, ValueError, OverflowError):
@@ -71,7 +71,7 @@ class TokenEstimator:
         if not usage:
             return
         if usage.get("prompt_tokens") is not None:
-            # Chat Completions reports cache hits as a subset of prompt_tokens.
+            # Chat Completions 的输入总量已包含缓存命中部分，不能重复相加。
             total_prompt_tokens = _as_token_count(usage["prompt_tokens"])
         else:
             cache_read = _as_token_count(
@@ -95,7 +95,7 @@ def _content_chars(message: Message) -> int:
 
 
 def find_cut(messages: list[Message], keep_recent_tokens: int, ratio: float | None) -> int | None:
-    """按内容向前保留近期消息，切点不得拆开 assistant(tool_calls) 和配套的 tool 消息。"""
+    """从末尾保留近期消息，避免在助手调用与对应工具结果之间切分。"""
     budget_chars = keep_recent_tokens / (ratio or 1 / CHARS_PER_TOKEN)
     start = system_count(messages)
     chars = 0

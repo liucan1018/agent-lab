@@ -51,6 +51,7 @@ export interface Snapshot {
 export interface Draft {
   text: string;
   attachment?: { name: string; text: string };
+  refs?: import("./protocol").ContextFileRef[];
 }
 
 export function modelStatus(p?: ModelProfile | null) {

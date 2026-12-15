@@ -1,4 +1,4 @@
-"""编码助手终端命令行入口（支持交互式 REPL、非阻塞输入、优雅 Ctrl+C 中止与单次执行模式）。"""
+"""编码助手命令行入口，支持交互会话和单次请求。"""
 
 from __future__ import annotations
 
@@ -98,7 +98,7 @@ async def handle_slash_command(
     *,
     renderer: TerminalRenderer | None = None,
 ) -> bool:
-    """处理 REPL 斜杠命令；返回 True 表示退出循环。"""
+    """处理交互式斜杠命令，返回 True 时退出循环。"""
     parts = raw_line[1:].strip().split(maxsplit=1)
     if not parts:
         return False
@@ -181,7 +181,6 @@ async def handle_slash_command(
         stream.flush()
         return False
 
-    # 透传至扩展注册的自定义命令
     try:
         result = await assistant.agent.extension_manager.ahandle_command(cmd, arg or None)
         if result is not None:
@@ -197,7 +196,7 @@ async def run_turn(
     prompt: str,
     renderer: TerminalRenderer,
 ) -> AgentEnd | None:
-    """执行单轮对话并通过渲染器流式输出（主线程上安装临时 SIGINT 处理器实现优雅中止）。"""
+    """流式展示本轮事件，在主线程临时接管中断信号。"""
     final_event: AgentEnd | None = None
     loop = asyncio.get_running_loop()
     interrupted = False
@@ -211,7 +210,7 @@ async def run_turn(
                 interrupted = True
                 loop.call_soon_threadsafe(assistant.abort)
             else:
-                # 二次 Ctrl+C 交给原处理器强制退出，避免用户无法脱身
+                # 再次按 Ctrl+C 时交还原处理器，允许用户强制退出。
                 if callable(prev_handler):
                     prev_handler(signum, frame)
                 else:

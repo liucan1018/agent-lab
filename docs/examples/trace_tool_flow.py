@@ -1,7 +1,8 @@
-"""Trace an Agent tool call through a local Chat Completions stream."""
+"""用本地模拟的 Chat Completions 响应流追踪工具调用全过程。"""
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 from pathlib import Path
@@ -62,7 +63,7 @@ def completion_stream(number, deltas, finish_reason, usage):
     )
 
 
-async def trace(workspace: Path):
+async def trace(workspace: Path, *, plan: bool = False):
     request_number = 0
 
     def handle(request):
@@ -72,6 +73,22 @@ async def trace(workspace: Path):
         show(f"HTTP request {request_number}", payload)
 
         if request_number == 1:
+            if plan:
+                assert any(t["function"]["name"] == "execute_plan" for t in payload["tools"])
+                arguments = json.dumps({"tasks": [
+                    {"id": "A", "tool": "multiply", "args": {"a": 37, "b": 1}},
+                    {"id": "B", "tool": "multiply", "args": {"a": 19, "b": 1}},
+                    {"id": "product", "tool": "multiply", "args": {
+                        "a": {"$ref": "A.data"}, "b": {"$ref": "B.data"},
+                    }},
+                ]})
+                return completion_stream(1, [
+                    {"role": "assistant", "tool_calls": [{
+                        "index": 0, "id": CALL_ID, "type": "function",
+                        "function": {"name": "execute_plan", "arguments": arguments[:50]},
+                    }]},
+                    {"tool_calls": [{"index": 0, "function": {"arguments": arguments[50:]}}]},
+                ], "tool_calls", {"prompt_tokens": 80, "completion_tokens": 120, "total_tokens": 200})
             return completion_stream(1, [
                 {"role": "assistant", "tool_calls": [{
                     "index": 0, "id": CALL_ID, "type": "function",
@@ -81,14 +98,21 @@ async def trace(workspace: Path):
             ], "tool_calls", {"prompt_tokens": 40, "completion_tokens": 10, "total_tokens": 50})
         if request_number == 2:
             observation = payload["messages"][-1]
-            assert observation == {"role": "tool", "content": "703", "tool_call_id": CALL_ID}
+            assert observation["role"] == "tool" and observation["tool_call_id"] == CALL_ID
+            if plan:
+                assert sum(m["role"] == "tool" for m in payload["messages"]) == 1
+                result = str(json.loads(observation["content"])["product"]["data"])
+            else:
+                assert observation == {"role": "tool", "content": "703", "tool_call_id": CALL_ID}
+                result = observation["content"]
+            assert result == "703"
             return completion_stream(2, [
                 {"role": "assistant", "content": "37 × 19 "},
-                {"content": f"= {observation['content']}。"},
+                {"content": f"= {result}。"},
             ], "stop", {"prompt_tokens": 58, "completion_tokens": 8, "total_tokens": 66})
         raise AssertionError(f"Unexpected request {request_number}")
 
-    config = Config(model=MODEL, max_tokens=64, api_key="local-test-key", max_retries=0)
+    config = Config(model=MODEL, max_tokens=512 if plan else 64, api_key="local-test-key", max_retries=0)
     session = SessionStore(workspace=workspace).create()
     async with AsyncOpenAI(
         api_key="local-test-key",
@@ -132,5 +156,8 @@ async def trace(workspace: Path):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--plan", action="store_true", help="Trace a three-node execute_plan call")
+    args = parser.parse_args()
     with TemporaryDirectory(prefix="agent-lab-trace-") as directory:
-        asyncio.run(trace(Path(directory)))
+        asyncio.run(trace(Path(directory), plan=args.plan))

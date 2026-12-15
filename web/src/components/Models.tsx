@@ -40,7 +40,7 @@ function ModelForm({
   try {
     host = new URL(target).host;
   } catch {
-    /* editing an incomplete URL */
+    // 用户输入期间地址可能尚不完整。
   }
   const changed = !!initial && (target !== initial.base_url || initial.provider !== provider);
   const reusable = initial?.configured && !changed && source === initial.source;

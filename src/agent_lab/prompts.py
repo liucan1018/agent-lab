@@ -1,4 +1,4 @@
-"""编码助手产品层 System Prompt 组装器。"""
+"""为编码助手组装系统提示。"""
 
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ def build_coding_system_prompt(
     extra_instructions: str | None = None,
     extra_guidelines: Sequence[str] | None = None,
 ) -> str:
-    """组装编码助手完整 System Prompt（角色 + 工作区路径 + 工具清单 + 规则 + 项目指南）。"""
+    """合并角色说明、工作区路径、可用工具、使用规则和项目指南。"""
     root = Path(workspace).resolve()
     sections: list[str] = [
         BASE_CODING_PROMPT,

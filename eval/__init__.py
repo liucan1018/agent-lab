@@ -1,1 +1,1 @@
-"""Agent Lab benchmark runner and context policy comparisons."""
+"""运行 Agent Lab 评测并比较上下文管理策略。"""

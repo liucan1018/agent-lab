@@ -42,7 +42,7 @@ class OAuthCredential(BaseModel):
     type: Literal["oauth"] = "oauth"
     access: SecretStr
     refresh: SecretStr
-    expires: int = 0  # Unix milliseconds; <= 0 means expiration is not tracked.
+    expires: int = 0  # 以毫秒为单位的 Unix 时间戳，非正值表示不跟踪过期时间。
     project_id: str = "aicode-consumers"
     email: str | None = None
     client_id: str | None = None

@@ -1,4 +1,4 @@
-"""本地凭据库、多 profile 与 Google OAuth 刷新。"""
+"""管理多组本地凭据并刷新 Google OAuth 令牌。"""
 
 from __future__ import annotations
 
@@ -52,7 +52,7 @@ def _check_endpoint(credential: ApiKeyCredential | OAuthCredential, base_url: st
 
 
 def _normalize_legacy_credential(value: dict) -> dict:
-    """将旧版 Antigravity 字段转为统一格式；冲突时拒绝覆盖。"""
+    """将旧版 Antigravity 字段转为统一格式，冲突时拒绝覆盖。"""
     entry = dict(value)
     if "type" not in entry and ("access" in entry or "access_token" in entry):
         entry["type"] = "oauth"
@@ -70,7 +70,7 @@ def _validate_store(data: dict) -> AuthStore:
     try:
         store = AuthStore.model_validate(data)
     except ValidationError:
-        # Validation errors may contain credential input values.
+        # 校验异常可能包含凭据原文，避免将原异常链传给调用方。
         raise AuthStoreError("Invalid credential store format") from None
     if store.version != 1:
         raise AuthStoreError("Unsupported credential store version")
@@ -81,7 +81,7 @@ def _validate_store(data: dict) -> AuthStore:
 
 
 class AuthManager:
-    """显式持久化凭据；读写和刷新使用跨进程文件锁。"""
+    """持久化本地凭据，读写和刷新时使用跨进程文件锁。"""
 
     def __init__(self, auth_path: Path | str | None = None, *, lock_timeout: float = 30.0,
                  allow_command: bool = False) -> None:
@@ -223,7 +223,7 @@ class AuthManager:
             return updated
 
     def resolve_token(self, provider: str, profile: str | None = None, *, base_url: str | None = None) -> str | None:
-        """从同一份 profile 校验请求端点并解析 token，缺少记录时返回 None。"""
+        """用同一份凭据配置校验请求端点并解析令牌，缺少记录时返回 None。"""
         provider = _name(provider, "provider").lower()
         if profile is not None:
             profile = _name(profile, "profile")
@@ -238,8 +238,7 @@ class AuthManager:
 
         _, _, credential = read_profile()
         if isinstance(credential, OAuthCredential) and credential.is_expired():
-            # Re-read under the refresh lock in case the profile changed or
-            # another caller has already rotated this token.
+            # 等待锁期间其他进程可能已更新配置或轮换令牌，持锁后必须重新读取。
             with self._lock():
                 store, profile_name, credential = read_profile()
                 if isinstance(credential, OAuthCredential) and credential.is_expired():

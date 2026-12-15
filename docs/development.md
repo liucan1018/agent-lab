@@ -1,6 +1,6 @@
 # 开发与交接指南
 
-本文档面向接手功能开发、缺陷修复或扩展定制的开发者，提供按改动类型的入口索引、核心不变式、兼容约定以及本地测试验证流程。
+先按改动定位源码与回归测试。要了解一次调用的顺序，请看[架构与数据流](architecture.md)。查参数和返回值，请看[接口参考](module-reference.md)。
 
 ---
 
@@ -15,10 +15,15 @@
 | 修改请求视图、预算估算或摘要边界 | `src/core/context/manager.py`, `budget.py`, `cache.py`, `src/core/tool_history.py` | `tests/core/test_context.py`, `tests/test_eval.py`, `tests/test_review_regressions.py` |
 | 修改摘要提示、文件足迹、工具输出落盘或缓存恢复 | `src/core/context/summary.py`, `storage.py`, `src/core/session/session.py` | `tests/core/test_context.py`, `tests/core/test_persistence_paths.py`, `tests/core/test_session.py` |
 | 新增/修改工具装饰器、校验或调度 | `src/core/tools/core.py`, `src/core/tools/prompt.py`, `src/core/registry.py`, `src/core/tools/builtin/` | `tests/core/test_tools.py` |
+| 模型 DAG 计划、结果引用或资源依赖 | `src/core/scheduler/`, `src/core/loop/tool_turn.py`, `src/core/loop/runner.py` | `tests/core/test_model_plan.py`, `tests/core/test_scheduler.py`, `tests/core/test_workspace_locks.py` |
 | 修改 JSONL 会话树、乐观锁或 Assets | `src/core/session/`, `src/core/paths.py` | `tests/core/test_session.py`, `tests/core/test_persistence_paths.py` |
 | 修改 Hooks、Extensions、Plugins、Skills、Subagents、Memory 或 TaskStore | `src/core/hooks.py`, `src/core/extensions.py`, `src/core/ecosystem.py`, `src/core/plugins.py`, `src/core/skills.py`, `src/core/subagents.py`, `src/core/subagent_tasks.py`, `src/core/memory.py`, `src/core/task_store.py`, `src/core/background.py` | `tests/core/test_agent_runtime.py`, `tests/test_review_regressions.py` |
 | 修改编码助手 CLI、工作区工具集或审批策略 | `src/agent_lab/app.py`, `src/agent_lab/cli.py`, `src/agent_lab/approval.py`, `src/agent_lab/tools/` | `tests/test_coding_assistant.py` |
-| 修改 Web FastAPI/SSE 后端或前端工作台 | `src/agent_lab/web/`, `web/src/` | `tests/test_web_service.py`、`tests/test_web_workbench.py`（前端：`cd web && npx tsc --noEmit`） |
+| Web 模型配置、项目权限、聊天与审批 | `src/agent_lab/web/` 下的 `server.py`、`service.py`、`models.py`、`vault.py`、`projects.py` | `tests/test_web_service.py`、`tests/test_web_workbench.py` |
+| SSE 回放、断线续传与任务切换 | `src/agent_lab/web/event_stream.py`、`web/src/api/client.ts`、`web/src/store/useAgentStore.ts` | `tests/test_web_event_stream.py`、`tests/test_web_v04.py` |
+| 工作模式、计划、文件引用与检查点 | `src/agent_lab/web/` 下的 `plans.py`、`workspace_files.py`、`checkpoints.py`，`src/agent_lab/app.py` | `tests/test_web_v03.py` |
+| 进度、补充要求、队列、用量与会话管理 | `src/agent_lab/web/telemetry.py`、`src/agent_lab/web/sessions_v04.py` | `tests/test_web_v04.py` |
+| Web 前端和协议 | `web/src/`、`src/agent_lab/web/schemas.py` | [前端检查与构建](../web/README.md#development) |
 | 调整 τ-bench 评测策略或指标 | `eval/experiment.py`, `eval/policies.py`, `eval/metrics.py`, `eval/report.py`, `eval/tau.py` | `tests/test_eval.py` |
 
 ---
@@ -40,7 +45,14 @@
 6. **LLM 门面与 Provider 边界**：
    - 通过 `LLM(Config(...))` 构造且未注入 `credentials` 时，要求显式提供 `Config.api_key`。
    - 直接构造 `OpenAIProvider` / `DeepSeekProvider` 时，允许通过环境变量或注入 `CredentialManager` 解析密钥。
-   - `StreamAccumulator.stream()` 对外维持 Never-Throw 契约，异常与取消统一转为 `StreamErrorEvent`。
+   - `stream()` / `achat_stream()` 逐帧返回 `StreamChunk`。不要依赖末块包含完整响应。`StreamAccumulator.stream()` 将普通请求异常和协作式取消转成 `StreamErrorEvent`，外部 `asyncio.CancelledError` 可以继续传播。
+7. **Web 工作模式与检查点**：
+   - `ask` / `plan` 只读模式必须在工具过滤、`ToolCallHook` 复核与受管文件工具入口三层阻止源码写入和 Shell 执行；服务端启动策略（如 `--no-shell`、只读目录、`min_approval`）始终优先于前端选择。
+   - 受管写工具首次修改文件前必须成功原子落盘原始字节与检查点清单，存储失败或超配额时禁止写入目标文件；撤销操作写前必须二次校验磁盘指纹，遇外部修改冲突保留现场不覆盖，且删除会话绝不隐式撤销文件。
+8. **Web 任务、用量与会话恢复**：
+   - 运行中补充要求（Steer）必须按 `client_request_id` 去重且在下一安全点至多送达一次；若任务在送达前中止或结束，必须显式标为 `undelivered`，不得自动发起新任务；后续执行队列每项必须生成独立 `task_id` 与检查点，前项中止或失败时自动暂停等待用户确认。
+   - 用量统计必须区分主模型、摘要与子代理；缺失用量必须保持 `None` / `"missing"` / `"partial"` 并展示「未返回」，严禁当作 0；缓存命中率仅在分母明确且大于 0 时计算；缺少可追溯计价配置时不得估算费用。
+   - 会话分叉与回退必须校验工具调用配对完整且禁止跨越 `compaction_floor`；两者仅操作 JSONL 会话树，绝不修改或撤销磁盘上的工作区源码文件；跨重启草稿记忆默认关闭，且附件正文严禁自动写入浏览器持久化存储。
 
 ---
 
@@ -50,6 +62,12 @@
 
 - **`tests/`**：面向 `llm` 适配层（配置、模型、OpenAI/DeepSeek Provider、流式聚合、凭据与 OAuth 认证）、`agent_lab` 编码助手 CLI/工具/Web 服务、`eval` 评测逻辑及代码审查回归用例（`tests/test_review_regressions.py`）。
 - **`tests/core/`**：核心运行时契约测试套件，覆盖 Agent 循环、工具并发/串行与超时隔离、会话 `O_APPEND` 与乐观锁、图片资产与路径兼容等。`tests/core/fakes.py` 提供了可复用的 `FakeLLM` 与 `response()` 辅助构造函数，新增运行时测试建议直接复用。
+
+### 调试流式响应和工具调度
+
+- 先运行下方两条追踪命令，比较第二次 HTTP 请求中的 `tool_call_id` 和工具结果。`--plan` 的三个子节点只发布执行进度，最终只有一条外层工具结果进入历史。
+- 参数有缺失时，先在 `llm.astream_events()` 核对 `ToolCallDeltaEvent.index` 和参数片段，再检查 `StreamDoneEvent.message.metadata`。`Agent.prompt_stream()` 不转发原始工具参数片段。
+- 排查并发顺序时，先看 `scheduler/planner.py` 中的资源冲突和成功依赖，再看 `scheduler/resources.py` 的共享工作区锁。同步工具超时后，工作线程可能继续读写。`WorkspaceLockManager` 必须在该线程退出前拒绝冲突访问，包括来自其他 Agent 的调用。
 
 ### 调试上下文压缩
 
@@ -67,12 +85,14 @@ uv run --locked --offline pytest -q tests
 
 # 运行端到端本地模拟工具流追踪示例
 uv run --locked --offline python -X utf8 docs/examples/trace_tool_flow.py
+
+# 追踪两个并发节点及一个引用两者结果的节点，检查下一轮模型只收到一条配对结果
+uv run --locked --offline python -X utf8 docs/examples/trace_tool_flow.py --plan
 ```
 
-若修改了前端代码（`web/src/`），请在 `web/` 目录额外执行 `npx tsc --noEmit` 与 `npm run build`。`pyproject.toml` 已预置 `[tool.ruff]` 与 `[tool.pyright]` 配置，便于接入本地或 CI 静态检查。
+首次准备前端依赖时，在仓库根目录执行 `npm --prefix web ci`。修改前端后执行 `npm --prefix web run typecheck` 和 `npm --prefix web run build`。`pyproject.toml` 已预置 `[tool.ruff]` 与 `[tool.pyright]` 配置，便于接入本地或 CI 静态检查。
 
 ### 常见开发注意事项
 
 - **Windows 文件原子替换**：在 Windows 上，防病毒软件或并发读句柄可能导致 `os.replace` 偶发 `PermissionError`（`winerror 5/32/33`）。涉及持久化文件替换时，请复用现有的原子写与退避重试辅助逻辑（`llm.auth._storage.atomic_write_text` 或 `Session._write_snapshot`）。
-- **同步写工具超时防护**：若新增或修改工具调度逻辑，需保留 `ToolRegistry._unfinished_writes` 对未退出同步工作线程的互斥守卫，避免超时后重入导致底层状态竞争。
 - **文档同步**：修改 `Config` 字段、`TurnOutcome` / `stop_reason` 语义、Provider 差异或默认路径时，请同步更新 [docs/module-reference.md](module-reference.md) 与 [docs/architecture.md](architecture.md)。

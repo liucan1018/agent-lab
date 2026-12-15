@@ -68,7 +68,7 @@ const CodeBlock: React.FC<{ lang: string; code: string; streaming?: boolean }> =
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     } catch {
-      // 忽略剪贴板权限拒绝
+      // 浏览器可能拒绝剪贴板权限。
     }
   };
 
@@ -95,7 +95,7 @@ const CodeBlock: React.FC<{ lang: string; code: string; streaming?: boolean }> =
   );
 };
 
-/** 轻量安全、支持未闭合流式代码块的 Markdown 渲染器（零外部依赖）。 */
+/** 支持流式渲染，响应尚未结束时也能展示未闭合的代码块。 */
 export const MarkdownView: React.FC<MarkdownViewProps> = ({ text }) => {
   if (!text) return null;
 
@@ -113,7 +113,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({ text }) => {
       continue;
     }
 
-    // 1. 围栏代码块（同时支持 3+ 反引号、带附加属性的 info string 与流式未闭合块）
+    // 结束围栏至少要与起始围栏等长，短围栏可能是代码正文。
     const fenceOpen = /^(`{3,})(.*)$/.exec(trimmed);
     if (fenceOpen) {
       const fenceTicks = fenceOpen[1];
@@ -143,7 +143,6 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({ text }) => {
       continue;
     }
 
-    // 2. 标题 (# ~ ######)
     const headingMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed);
     if (headingMatch) {
       const level = headingMatch[1].length;
@@ -160,7 +159,6 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({ text }) => {
       continue;
     }
 
-    // 3. 引用块 (>)
     if (/^>\s?/.test(trimmed)) {
       const quoteLines: string[] = [];
       while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
@@ -188,7 +186,6 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({ text }) => {
       continue;
     }
 
-    // 4. 无序列表
     if (/^[-*]\s+/.test(trimmed)) {
       const items: string[] = [];
       while (i < lines.length && /^[-*]\s+/.test(lines[i].trim())) {
@@ -205,7 +202,6 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({ text }) => {
       continue;
     }
 
-    // 5. 有序列表
     if (/^\d+\.\s+/.test(trimmed)) {
       const items: string[] = [];
       while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
@@ -222,7 +218,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({ text }) => {
       continue;
     }
 
-    // 6. 普通段落（遇到空行或块级语法终止）
+    // 遇到新的块级语法时结束段落，将当前行留给外层循环处理。
     const paraLines: string[] = [];
     while (i < lines.length) {
       const curTrim = lines[i].trim();
@@ -240,7 +236,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({ text }) => {
       i += 1;
     }
     if (paraLines.length === 0 && i < lines.length) {
-      // 兜底消费当前行，防止任何块级正则边界不一致导致死循环
+      // 即使块级判断不一致也要消费一行，避免重复解析同一位置。
       paraLines.push(lines[i]);
       i += 1;
     }

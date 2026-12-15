@@ -1,8 +1,5 @@
 # pyright: reportUnusedCallResult=false
-"""demo 入口：跑三个固定问题，展示原生异步 ReAct 循环、流式打字机与并发工具执行。
-
-运行：uv run python -m core.main（需要设置 OPENAI_API_KEY 和 OPENAI_MODEL 环境变量）
-"""
+"""用三个独立会话演示流式输出和并发工具调用。运行命令为 uv run python -m core.main。"""
 
 from __future__ import annotations
 
@@ -55,17 +52,15 @@ def get_weather(city: str) -> str:
 
 TOOLS = [multiply, get_current_time, get_weather]
 
-# 演示层的系统提示词：agent-lab 库层没有默认值，
-# 给什么提示词是应用层（本 demo）的选择。
+# 演示应用自行提供系统提示，运行时不预设助手角色。
 DEMO_SYSTEM_PROMPT = "You are a helpful assistant. Use the available tools when they help; answer directly when they don't."
 
 
 def print_events(event: Event) -> None:
-    """把循环事件打印成 demo 过程输出（Agent 不内置 print，输出是应用层的选择）。"""
+    """将运行事件转换为终端输出。"""
     if isinstance(event, TurnStart):
         print(f"\n[round {event.iteration}]")
     elif isinstance(event, MessageUpdate):
-        # 流式 Token 打字机增量打印
         if event.chunk and getattr(event.chunk, "content", None):
             sys.stdout.write(event.chunk.content)
             sys.stdout.flush()
@@ -93,7 +88,7 @@ def build_llm() -> LLM:
 
 async def amain() -> None:
     llm = build_llm()
-    store = SessionStore()  # 默认 workspace=cwd
+    store = SessionStore()
     for question in QUESTIONS:
         print(f"\n{'=' * 20} 问题: {question} {'=' * 20}")
         session = store.create()

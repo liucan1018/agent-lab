@@ -1,9 +1,5 @@
 # pyright: reportUnusedCallResult=false, reportAttributeAccessIssue=false
-"""Session 管理：树结构会话 + JSONL 文件持久化（纯正 Tau 只追加多态体系，配 my-agent-llm Message）。
-
-一个会话 = 一棵树（entry 带 id/parent_id）+ current_id 指针。rewind = 移动指针、
-旧分支保留。文件格式为纯粹的 SessionEntry 流：第 1 行是 SessionInfoEntry，后续每行为 MessageEntry/CompactionEntry 等。
-"""
+"""用 JSONL 保存会话树。回退只切换当前节点，后续消息从该节点分支。"""
 
 from __future__ import annotations
 
@@ -37,11 +33,14 @@ from .tree import path_to_entry
 
 
 class SessionConflictError(RuntimeError):
-    """The session has changed on disk since this instance read it."""
+    """会话文件自上次读取后已被修改，需重新加载后再写入。"""
+
+
+_UNSET: Any = object()
 
 
 class SessionTree:
-    """树：entries（id→entry）+ current_id 指针 + root_id。"""
+    """按 ID 索引会话条目，分别记录根节点和当前节点。"""
 
     def __init__(self) -> None:
         self.entries: dict[str, SessionEntry] = {}
@@ -55,7 +54,7 @@ class SessionTree:
         parent_id: str | None = None,
         **metadata: Any,
     ) -> MessageEntry:
-        """追加到 current 下（或指定 parent）。首个 entry 成为根。"""
+        """默认追加到当前节点下，首个条目成为根节点。"""
         if parent_id is None:
             parent_id = self.current_id
         entry = MessageEntry(
@@ -74,13 +73,13 @@ class SessionTree:
         return entry
 
     def get_current_path(self) -> list[SessionEntry]:
-        """根 → current 的路径（Agent 上下文用）。空树返回 []。"""
+        """返回根到当前节点的路径，空树返回空列表。"""
         if self.current_id is None:
             return []
         return self.get_path_to_entry(self.current_id)
 
     def get_path_to_entry(self, entry_id: str) -> list[SessionEntry]:
-        """根 → entry_id 的路径（fork 用）。不存在抛 ValueError。"""
+        """返回根到指定节点的路径，节点不存在时抛出 ValueError。"""
         if entry_id not in self.entries:
             raise ValueError(f"Entry {entry_id} not found")
         try:
@@ -89,15 +88,14 @@ class SessionTree:
             raise ValueError(str(exc)) from exc
 
     def rewind(self, entry_id: str) -> None:
-        """移动 current 指针到已有节点；新 entry 将在其下追加（长新枝）。不存在抛 ValueError。"""
+        """移动当前指针，保留原分支。"""
         if entry_id not in self.entries:
             raise ValueError(f"Entry {entry_id} not found")
         self.current_id = entry_id
 
     @classmethod
     def from_jsonl_iter(cls, lines: Iterable[str]) -> SessionTree:
-        """从迭代器恢复树（支持 LeafEntry 指针跳转与 CompactionEntry 不移动 current_id）。
-        中途某行损坏抛 ValueError（带行号），尾行由 load 处理。"""
+        """按行重建会话树。分支切换记录改变当前指针，压缩记录保留指针原位。"""
         tree = cls()
         for idx, line in enumerate(
             lines, start=2
@@ -123,10 +121,7 @@ class SessionTree:
 
 
 class Session:
-    """一个会话 = 树 + 路径 + JSONL 文件（纯正 Tau 多态 SessionEntry 流）。
-
-    文件第 1 行是 SessionInfoEntry，后续每行是一个多态 SessionEntry。
-    """
+    """会话文件首行保存元数据，后续各行保存树节点和分支切换记录。"""
 
     def __init__(
         self,
@@ -136,7 +131,7 @@ class Session:
         metadata: dict | None = None,
         workspace: Path | str | None = None,
     ):
-        """新建会话（纯对话，不含 system）。不立即写文件。"""
+        """创建会话对象，推迟到首次保存时建文件。"""
         self.path = Path(path).resolve()
         self.id = f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid4().hex[:8]}"
         self.created_at = datetime.now().isoformat()
@@ -149,15 +144,14 @@ class Session:
         self.compaction_floor: str | None = None
         self.metadata = (
             metadata or {}
-        )  # 额外元数据（子代理：agent_type/parent_session_id），进 SessionInfoEntry
+        )  # 子代理类型和父会话 ID 等信息随文件头保存。
         self._revision: bytes | None = None
         self._file_lock = _session_file_lock(self.path)
         self._storage: JsonlSessionStorage | None = None
 
     @classmethod
     def load(cls, path: Path, *, workspace: Path | str | None = None) -> Session:
-        """从 JSONL 文件恢复整棵树。首行非 SessionInfoEntry → ValueError；
-        非尾行损坏 → ValueError（带行号）；尾行撕裂 → 丢弃该行（宽容兜底）。"""
+        """从文件重建会话树。允许忽略未写完的尾行，文件头或中间条目损坏时抛出异常。"""
         path = Path(path).resolve()
         try:
             data = path.read_bytes()
@@ -236,8 +230,7 @@ class Session:
             snapshot_entries is not None and len(tree_lines) > snapshot_entries
         ) or saw_leaf_entry
 
-        # 快照尾部恰好等于 snapshot_entries 或旧版无 snapshot_entries 的全量快照文件：
-        # 以首行 metadata["current_id"] 恢复当前分支指针。
+        # 仅在快照后没有追加记录时采用文件头的指针。旧格式则以有无分支切换记录判断。
         if (snapshot_entries is not None and len(tree_lines) <= snapshot_entries) or (
             snapshot_entries is None and not saw_leaf_entry
         ):
@@ -248,8 +241,7 @@ class Session:
         if isinstance(root, str) and root in tree.entries:
             tree.root_id = root
 
-        # The persisted cwd describes the original run. Bind local state to a
-        # workspace chosen by the caller or to the session's current location.
+        # 文件头的 cwd 记录原运行目录。会话迁移后，本地状态应跟随指定工作区或文件当前位置。
         session = cls(
             path=path,
             cwd=first_entry.cwd,
@@ -281,7 +273,7 @@ class Session:
         parent_id: str | None = None,
         **metadata: Any,
     ) -> MessageEntry:
-        """加到树并 O(1) 追加落盘（首次建文件时原子写入头节点）。"""
+        """将消息追加到当前分支，首次保存时一并写入会话头。"""
         with self._edit() as appended:
             entry = self.tree.add_entry(role, content, parent_id, **metadata)
             entry.message = self._hydrate_message_images(entry.message)
@@ -289,7 +281,7 @@ class Session:
         return entry
 
     def _hydrate_message_images(self, message: Message) -> Message:
-        """从磁盘资产目录透明水合图片的 Base64 数据并还原为规范格式。"""
+        """根据图片引用从会话资源目录读回 Base64 数据。"""
         if not isinstance(message.content, list):
             return message
         has_hydrated = False
@@ -310,11 +302,47 @@ class Session:
         return message
 
     def get_current_path_messages(self, hydrate_images: bool = True) -> list[Message]:
-        """当前路径上的纯对话消息列表（自动排除非 MessageEntry 节点）。
-
-        hydrate_images=True 时自动从会话资产目录水合图片 Base64 数据，确保送给 LLM Provider 时具备完整视觉内容。
-        """
+        """只返回当前分支的对话消息，默认从磁盘加载图片内容。"""
         return self._messages_from(self.tree.get_current_path(), hydrate_images=hydrate_images)
+
+    def get_current_path_message_entries(self, hydrate_images: bool = False) -> list[MessageEntry]:
+        """保留消息的节点 ID、父节点和时间戳，默认不加载图片。"""
+        entries = [entry for entry in self.tree.get_current_path() if isinstance(entry, MessageEntry)]
+        if not hydrate_images:
+            return entries
+        result: list[MessageEntry] = []
+        for entry in entries:
+            hydrated = self._hydrate_message_images(entry.message)
+            result.append(entry.model_copy(update={"message": hydrated}) if hydrated is not entry.message else entry)
+        return result
+
+    def list_branch_leaves(self) -> list[dict[str, Any]]:
+        """列出各分支的叶节点，便于找回回退前的分支。"""
+        msg_entries = {eid: e for eid, e in self.tree.entries.items() if isinstance(e, MessageEntry)}
+        if not msg_entries:
+            return []
+        parent_ids = {e.parent_id for e in msg_entries.values() if e.parent_id in msg_entries}
+        leaf_ids = [eid for eid in msg_entries if eid not in parent_ids]
+        if self.tree.current_id in msg_entries and self.tree.current_id not in leaf_ids:
+            leaf_ids.append(self.tree.current_id)
+
+        branches: list[dict[str, Any]] = []
+        for lid in leaf_ids:
+            path = [e for e in self.tree.get_path_to_entry(lid) if isinstance(e, MessageEntry)]
+            last = path[-1]
+            preview = last.message.text_content.strip().replace("\n", " ")[:80]
+            branches.append(
+                {
+                    "leaf_id": lid,
+                    "is_current": lid == self.tree.current_id,
+                    "message_count": len(path),
+                    "last_role": last.message.role,
+                    "preview": preview,
+                    "timestamp": getattr(last, "timestamp", None),
+                }
+            )
+        branches.sort(key=lambda b: (not b["is_current"], -(b["timestamp"] or 0.0)))
+        return branches
 
     def _messages_from(
         self, entries: Iterable[SessionEntry], *, hydrate_images: bool = True
@@ -331,19 +359,28 @@ class Session:
         covered_count: int,
         retained_tail: list[dict],
         tokens_before: int,
+        tokens_after: int | None = None,
+        summarized_count: int | None = None,
         summary_usage: dict | None = None,
         summary_model: str | None = None,
+        duration_ms: int | None = None,
     ) -> None:
-        """写一条 CompactionEntry（不动 current_id）+ 更新 compaction_floor。"""
+        """保存摘要并更新回退下限，保持当前对话节点不变。"""
         metadata: dict[str, Any] = {
             "retained_tail": retained_tail,
             "covered_count": covered_count,
             "tokens_before": tokens_before,
         }
+        if tokens_after is not None:
+            metadata["tokens_after"] = tokens_after
+        if summarized_count is not None:
+            metadata["summarized_count"] = summarized_count
         if summary_usage is not None:
             metadata["summary_usage"] = summary_usage
         if summary_model is not None:
             metadata["summary_model"] = summary_model
+        if duration_ms is not None:
+            metadata["duration_ms"] = duration_ms
         entry = CompactionEntry(
             summary=summary,
             replaces_entry_ids=[],
@@ -356,11 +393,42 @@ class Session:
             appended.append(entry)
 
     def get_full_history_messages(self) -> list[Message]:
-        """完整对话历史（等同于 get_current_path_messages，排除非 MessageEntry 节点）。"""
+        """返回当前分支未经压缩的完整对话。"""
         return self.get_current_path_messages()
 
+    def get_latest_compaction_info(self) -> dict[str, Any] | None:
+        """返回当前分支最近一次压缩的统计信息，未压缩时返回 None。"""
+        by_parent = {
+            entry.parent_id: entry
+            for entry in self.tree.entries.values()
+            if isinstance(entry, CompactionEntry)
+        }
+        latest = next(
+            (by_parent[e.id] for e in reversed(self.tree.get_current_path()) if e.id in by_parent),
+            by_parent.get(None),
+        )
+        if latest is None:
+            return None
+        md = latest.metadata or {}
+        try:
+            covered_count = int(md.get("covered_count", 0))
+        except (ValueError, TypeError):
+            covered_count = 0
+        return {
+            "entry_id": latest.id,
+            "parent_id": latest.parent_id,
+            "tokens_before": md.get("tokens_before"),
+            "tokens_after": md.get("tokens_after"),
+            "summarized_count": md.get("summarized_count"),
+            "covered_count": covered_count,
+            "summary_usage": md.get("summary_usage"),
+            "summary_model": md.get("summary_model"),
+            "duration_ms": md.get("duration_ms"),
+            "timestamp": getattr(latest, "timestamp", None),
+        }
+
     def get_latest_compaction_cache(self) -> dict | None:
-        """当前分支上最新一条 CompactionEntry → {summary, covered_count, retained_tail}；无则 None。"""
+        """读取当前分支最近一次压缩的摘要、覆盖范围和保留尾部。"""
         # 同一节点可能多次手动压缩。按追加顺序保留最后一条，再从当前叶子向根查找。
         by_parent = {
             entry.parent_id: entry
@@ -388,7 +456,7 @@ class Session:
         }
 
     def rewind(self, entry_id: str) -> None:
-        """移动 current 指针（旧分支保留）并追加 LeafEntry 落盘。压缩后只能回 floor（含）之后，否则 ValueError。"""
+        """追加分支切换记录，目标必须位于压缩下限或其后代节点。"""
         with self._edit() as appended:
             if self.compaction_floor is not None and not self._after_floor(entry_id):
                 raise ValueError(
@@ -399,7 +467,7 @@ class Session:
             appended.append(LeafEntry(parent_id=entry_id, leaf_id=entry_id))
 
     def _after_floor(self, entry_id: str) -> bool:
-        """entry_id 是否在 compaction_floor（含）之后长出的节点：等于 floor，或沿 parent 链能走到 floor。"""
+        """检查目标节点是否为压缩下限节点或其后代。"""
         if entry_id == self.compaction_floor:
             return True
         cur = self.tree.entries.get(entry_id)
@@ -419,21 +487,73 @@ class Session:
         val = self.metadata.get("name") or self.metadata.get("title")
         return val if isinstance(val, str) and val.strip() else None
 
-    def set_name(self, name: str | None) -> str | None:
-        """设置或清除会话自定义名称（原子更新首行快照）。"""
+    @property
+    def pinned(self) -> bool:
+        return bool(self.metadata.get("pinned", False))
+
+    @property
+    def archived(self) -> bool:
+        return bool(self.metadata.get("archived", False))
+
+    @property
+    def manual_title(self) -> bool:
+        return bool(self.metadata.get("manual_title", False))
+
+    def set_name(self, name: str | None, *, manual: bool = True) -> str | None:
+        """设置或清除会话名称（原子更新首行快照）。manual=False 时绝不覆盖手动标题。"""
         cleaned = name.strip() if isinstance(name, str) else ""
         normalized = cleaned or None
+        if not manual and (self.manual_title or self.name):
+            return self.name
         with self._edit():
             if normalized is None:
                 self.metadata.pop("name", None)
                 self.metadata.pop("title", None)
+                if manual:
+                    self.metadata["manual_title"] = False
             else:
                 self.metadata["name"] = normalized
                 self.metadata["title"] = normalized
+                self.metadata["manual_title"] = bool(manual)
         return normalized
+
+    def update_organization(
+        self,
+        *,
+        name: Any = _UNSET,
+        pinned: bool | None = None,
+        archived: bool | None = None,
+        manual: bool = True,
+    ) -> dict[str, Any]:
+        """原子更新会话标题、置顶与归档状态。"""
+        with self._edit():
+            if name is not _UNSET:
+                cleaned = name.strip() if isinstance(name, str) else ""
+                normalized = cleaned or None
+                if manual or not (self.manual_title or self.name):
+                    if normalized is None:
+                        self.metadata.pop("name", None)
+                        self.metadata.pop("title", None)
+                        if manual:
+                            self.metadata["manual_title"] = False
+                    else:
+                        self.metadata["name"] = normalized
+                        self.metadata["title"] = normalized
+                        self.metadata["manual_title"] = bool(manual)
+            if pinned is not None:
+                self.metadata["pinned"] = bool(pinned)
+            if archived is not None:
+                self.metadata["archived"] = bool(archived)
+        return {
+            "name": self.name,
+            "pinned": self.pinned,
+            "archived": self.archived,
+            "manual_title": self.manual_title,
+        }
 
     @contextmanager
     def _edit(self) -> Iterator[list[SessionEntry]]:
+        """持锁核对磁盘版本并提交修改。发生异常时恢复内存中的树、分支指针和元数据。"""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._file_lock:
             hasher = hashlib.sha256()
@@ -451,6 +571,7 @@ class Session:
                 revision: bytes | None = hasher.digest()
             except FileNotFoundError:
                 revision = None
+            # 文件锁只能串行化写入，还需防止较早加载的实例覆盖其他实例的提交。
             if revision != self._revision:
                 raise SessionConflictError(
                     f"Session changed on disk. Reopen it before saving: {self.path}"
@@ -487,7 +608,7 @@ class Session:
         hasher: Any,
         needs_leading_newline: bool = False,
     ) -> None:
-        """O(1) 增量追加新条目至 JSONL 末尾（先内存序列化防半写，再 append + fsync）。"""
+        """先序列化整批条目再追加，写入并同步到磁盘后才更新版本指纹。"""
         chunks: list[bytes] = []
         if needs_leading_newline:
             chunks.append(b"\n")
@@ -545,7 +666,7 @@ class Session:
                     digest.update(line)
                 f.flush()
                 os.fsync(f.fileno())
-            # A Windows reader can briefly prevent replacement by opening without delete sharing.
+            # Windows 上未共享删除权限的读句柄会暂时阻止文件替换。
             for delay in (0.02, 0.04, 0.08, None):
                 try:
                     os.replace(temp_path, self.path)
@@ -560,7 +681,7 @@ class Session:
                 temp_path.unlink(missing_ok=True)
 
     def append_entry(self, entry: SessionEntry) -> None:
-        """追加一条任意多态 SessionEntry（普通条目 O(1) 追加，头信息变更重写快照）。"""
+        """追加会话条目，文件头变化时重写快照。"""
         with self._edit() as appended:
             is_info = isinstance(entry, SessionInfoEntry)
             if is_info:
@@ -580,13 +701,13 @@ class Session:
                 appended.append(entry)
 
     def reset(self) -> None:
-        """清空树 + 原子重写（纯对话，不含 system）。唯一破坏性操作。"""
+        """清空所有分支并重写会话文件。"""
         with self._edit():
             self.tree = SessionTree()
             self.compaction_floor = None
 
     def fork(self, entry_id: str, new_path: Path | None = None) -> Session:
-        """从某 entry 分叉为新会话：复制根到 entry 的路径为新会话（新 id/路径，独立演化）。"""
+        """复制从根到指定节点的路径，为新会话分配独立的 ID 和文件。"""
         if entry_id not in self.tree.entries:
             raise ValueError(f"Entry {entry_id} not found")
         if new_path is None:
@@ -612,7 +733,7 @@ class Session:
         return self._storage
 
     def get_state(self) -> SessionState:
-        """获取从根到当前 current_id 的 SessionState 状态快照。"""
+        """重建根到当前节点的会话状态。"""
         return SessionState(
             messages=tuple(self.get_current_path_messages()),
             active_leaf_id=self.tree.current_id,

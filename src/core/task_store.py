@@ -1,4 +1,4 @@
-"""TaskItem 数据模型与 TaskStore DAG 依赖状态机。"""
+"""维护任务依赖关系，并将任务状态写入工作区。"""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ TaskStatus = Literal["pending", "in_progress", "completed", "deleted"]
 
 @dataclass
 class TaskItem:
-    """单个结构化工单项（对标 OpenHands TaskItem 与 trpc-agent TaskRecord）。"""
+    """记录任务状态及其上下游依赖。"""
 
     id: str
     subject: str
@@ -32,7 +32,7 @@ class TaskItem:
 
 
 class TaskStore:
-    """基于 DAG 依赖图与原子持久化的项目任务仓库。"""
+    """在文件锁内更新任务依赖图，原子保存变更。"""
 
     def __init__(
         self,
@@ -130,7 +130,7 @@ class TaskStore:
         metadata: dict | None = None,
         blocked_by: list[str] | None = None,
     ) -> TaskItem:
-        """创建新任务，自动分配递增 ID（锁内读-改-写，防止跨进程覆盖）。"""
+        """在锁内读取最新状态并分配递增 ID，避免并发创建时重号。"""
         sub = subject.strip()
         if not sub:
             raise ValueError("Task subject cannot be empty")
@@ -171,7 +171,7 @@ class TaskStore:
         add_blocked_by: list[str] | None = None,
         remove_blocked_by: list[str] | None = None,
     ) -> tuple[TaskItem, list[str]]:
-        """局部增量更新任务字段与 DAG 依赖，并计算自动解锁列表（锁内读-改-写）。"""
+        """更新任务和依赖关系，返回本次解除阻塞的任务。"""
         with self._lock():
             self._load_from_disk_unlocked()
             if task_id not in self.tasks:
@@ -224,7 +224,6 @@ class TaskStore:
             return task, unblocked
 
     def get(self, task_id: str) -> TaskItem:
-        """获取单个任务详情。"""
         if task_id not in self.tasks:
             raise KeyError(f"Task '{task_id}' not found")
         return self.tasks[task_id]
@@ -234,12 +233,12 @@ class TaskStore:
         return [t for t in self.tasks.values() if include_deleted or t.status != "deleted"]
 
     async def batch_write(self, todos: list[dict[str, Any]]) -> list[TaskItem]:
-        """批量/便签增量写入（按 id 更新或新增，锁内读-改-写）。"""
+        """按 ID 批量更新或新增任务。"""
         valid_statuses = ("pending", "in_progress", "completed", "deleted")
         with self._lock():
             self._load_from_disk_unlocked()
             if self.enforce_single_in_progress:
-                # 预检单 in_progress 约束
+                # 写入前检查整批变更，确保最多只有一个进行中的任务。
                 projected = {tid: t.status for tid, t in self.tasks.items()}
                 next_id = self._next_id
                 for item in todos:
@@ -281,7 +280,6 @@ class TaskStore:
             return self.list()
 
     def clear(self) -> None:
-        """清空所有工单并落盘。"""
         with self._lock():
             self.tasks.clear()
             self._next_id = 1

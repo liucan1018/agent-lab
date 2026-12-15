@@ -32,10 +32,7 @@ def _image_asset_path(base_dir: Path, asset_path: str) -> Path:
 
 
 def save_image_asset(base_dir: Path, data_base64: str, mime_type: str) -> dict[str, Any]:
-    """将 Base64 图片二进制资产溢出落盘至 <base_dir>/images/<sha256>.<ext>。
-
-    内容寻址（Content-Addressed）：以 SHA-256 命名，天然去重、防篡改。
-    """
+    """按图片原始字节的 SHA-256 命名，复用相同内容的文件，返回相对路径及图片元数据。"""
     if data_base64.startswith("data:"):
         header, separator, data_base64 = data_base64.partition(",")
         if not separator or not header.lower().endswith(";base64"):
@@ -80,6 +77,6 @@ def save_image_asset(base_dir: Path, data_base64: str, mime_type: str) -> dict[s
 
 
 def load_image_asset(base_dir: Path, asset_path: str) -> str:
-    """从磁盘文件加载图片资产并转回 Base64 字符串（供大模型 Provider 请求组装）。"""
+    """将会话图片读为模型请求所需的 Base64 字符串。"""
     raw_bytes = _image_asset_path(base_dir, asset_path).read_bytes()
     return base64.b64encode(raw_bytes).decode("ascii")

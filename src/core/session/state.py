@@ -1,9 +1,4 @@
-"""Pure in-memory state fold projection for session entries.
-
-Provides the immutable SessionState dataclass and pure function folding over
-path entries from root to leaf, applying model changes, thinking levels,
-labels, leaf pointers, and compaction history replacements.
-"""
+"""沿指定分支依次应用会话条目，在内存中重建运行时状态。"""
 
 from __future__ import annotations
 
@@ -28,7 +23,7 @@ def _apply_compaction(
     items: list[tuple[str, Message]],
     entry: CompactionEntry,
 ) -> list[tuple[str, Message]]:
-    """将 replaces_entry_ids 范围内的消息条目折叠为一条 UserMessage 摘要。"""
+    """用一条用户角色的摘要消息替换指定条目。"""
     summary_text = entry.summary
     prefix = "Previous conversation summary:\n"
     if summary_text.startswith(prefix):
@@ -60,10 +55,7 @@ def _apply_compaction(
 
 @dataclass(frozen=True, slots=True)
 class SessionState:
-    """不可变运行时会话状态快照。
-
-    通过事件溯源沿树状 DAG 路径纯函数折叠聚合生成，无锁且线程安全。
-    """
+    """会话在指定分支上的状态快照。"""
 
     messages: tuple[Message, ...] = ()
     model: str | None = None
@@ -78,15 +70,14 @@ class SessionState:
         entries: Sequence[SessionEntry],
         leaf_id: str | None = None,
     ) -> SessionState:
-        """纯函数折叠投影：沿根至 leaf_id 的路径条目无锁计算出最新运行时状态。"""
+        """按根到叶的顺序应用模型切换、标签和摘要等变更。"""
         if not entries:
             return cls()
 
-        # 确定目标叶节点 ID
         if leaf_id is not None:
             target_leaf_id = leaf_id
         else:
-            # 若存在 LeafEntry 指针，取最后一条 LeafEntry 指定的叶节点
+            # 未指定目标时，优先使用最后一次分支切换记录。
             target_leaf_id = None
             for entry in reversed(entries):
                 if isinstance(entry, LeafEntry):
@@ -95,10 +86,8 @@ class SessionState:
             if target_leaf_id is None:
                 target_leaf_id = entries[-1].id
 
-        # 提取从根至目标叶节点的有序单链路径
         path = path_to_entry(entries, target_leaf_id)
 
-        # 沿路径纯函数折叠投影
         items: list[tuple[str, Message]] = []
         model: str | None = None
         provider: str | None = None

@@ -1,4 +1,4 @@
-"""从字面量、环境变量或显式允许的命令解析 API key。"""
+"""从字面量、环境变量或显式允许的命令中解析 API 密钥。"""
 
 from __future__ import annotations
 

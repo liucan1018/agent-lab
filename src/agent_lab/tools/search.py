@@ -1,4 +1,4 @@
-"""跨平台工作区代码检索工具：grep。"""
+"""在工作区内按正则表达式或字面量检索文本。"""
 
 from __future__ import annotations
 
@@ -17,12 +17,10 @@ from ._workspace import (
 )
 
 MAX_GREP_MATCHES = 100
-MAX_FILE_BYTES = 2 * 1024 * 1024  # 跳过超过 2MB 的超大单文件
+MAX_FILE_BYTES = 2 * 1024 * 1024
 
 
 def make_grep_tool(workspace: Path) -> Tool:
-    """在工作区代码中执行正则或字面量检索。"""
-
     @tool(
         name="grep",
         is_parallel_safe=True,

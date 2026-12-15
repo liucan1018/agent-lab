@@ -1,7 +1,4 @@
-"""模型边界层高阶流式事件模型（对标 Tau provider_events）。
-
-提供供应商中立的高阶流式生命周期事件，携带实时累积的 partial: Message 快照。
-"""
+"""模型流式事件。增量事件携带截至当前片段的消息快照。"""
 
 from __future__ import annotations
 
@@ -24,12 +21,12 @@ __all__ = [
 
 @dataclass(frozen=True)
 class StreamEvent:
-    """高阶流式事件基类。"""
+    """所有供应商共用的流式事件基类。"""
 
 
 @dataclass(frozen=True)
 class StreamStartEvent(StreamEvent):
-    """首个 Token 生成时发射，携带初始 partial Message 快照。"""
+    """首次接收响应片段时提供初始消息快照，空流也会发出此事件。"""
 
     partial: Message
 
@@ -44,7 +41,7 @@ class TextDeltaEvent(StreamEvent):
 
 @dataclass(frozen=True)
 class ThinkingDeltaEvent(StreamEvent):
-    """思维链推理增量事件。"""
+    """推理内容的增量。"""
 
     delta: str
     partial: Message
@@ -60,16 +57,18 @@ class RefusalDeltaEvent(StreamEvent):
 
 @dataclass(frozen=True)
 class ToolCallDeltaEvent(StreamEvent):
-    """工具参数增量事件。"""
+    """工具调用增量。仅传递 ID 或名称时，参数 delta 为空字符串。"""
 
     index: int
     delta: str
     partial: Message
+    id: str | None = None
+    name: str | None = None
 
 
 @dataclass(frozen=True)
 class ToolCallDoneEvent(StreamEvent):
-    """单个工具调用参数组装完毕事件。"""
+    """工具参数已组装并通过解析，实际执行仍由完整回复的终态决定。"""
 
     index: int
     tool_call: ToolCall
@@ -78,7 +77,7 @@ class ToolCallDoneEvent(StreamEvent):
 
 @dataclass(frozen=True)
 class StreamDoneEvent(StreamEvent):
-    """流式正常结束事件，携带完整完型的 Message 实体与 Usage。"""
+    """响应流已结束，携带完整消息和供应商返回的用量。"""
 
     message: Message
     usage: dict[str, int] | None = None
@@ -89,5 +88,5 @@ class StreamErrorEvent(StreamEvent):
     """流式异常或中途取消事件。"""
 
     error: Message
-    stop_reason: str = "error"  # "error" | "cancelled"
+    stop_reason: str = "error"  # 区分请求失败和主动取消。
     exc: Exception | None = None

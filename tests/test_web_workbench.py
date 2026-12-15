@@ -1,4 +1,4 @@
-"""v0.2 C01–C04. Exercise the HTTP boundary without external services."""
+"""通过本地 HTTP 请求验证工作台接口，无需连接外部服务。"""
 
 import asyncio
 import time
@@ -74,7 +74,7 @@ def test_unconfigured_probe_and_redaction(projects, monkeypatch, caplog):
     monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
     with TestClient(make_app(a, b)) as c:
         schema = c.get("/openapi.json").json()
-        assert schema["info"]["version"] == "0.2.0"
+        assert schema["info"]["version"] == "0.4.0"
         assert "/api/models" in schema["paths"] and "/api/projects/open" in schema["paths"]
         assert not c.get("/api/health").json()["model_configured"]
         assert c.post("/api/chat/stream", json={"message": "no"}).status_code == 409

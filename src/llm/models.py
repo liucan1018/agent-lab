@@ -21,7 +21,7 @@ import math
 
 
 def _validate_json_value(value: Any, active: set[int] | None = None) -> None:
-    """Reject values that cannot be represented faithfully as JSON."""
+    """拒绝无法无损表示为 JSON 的值。"""
     if value is None or type(value) in (str, bool, int):
         return
     if type(value) is float:
@@ -65,7 +65,7 @@ class ImageContent(TypedDict):
 
 
 def normalize_image(value: Any) -> Any:
-    """在 Pydantic 校验 ImageContent 前处理原始输入。"""
+    """校验前统一图片媒体类型，移除仅含空白的图片数据和路径。"""
     if not isinstance(value, Mapping):
         return value
 
@@ -89,7 +89,7 @@ def normalize_image(value: Any) -> Any:
 
 
 def validate_image(image: ImageContent) -> ImageContent:
-    """在字段类型校验完成后检查图片来源。"""
+    """图片必须提供内联数据或资源路径。"""
     if not image.get("data") and not image.get("asset_path"):
         raise ValueError("Image block must contain non-empty 'data' or 'asset_path'")
     return image
@@ -101,7 +101,6 @@ ImageBlock = Annotated[
     AfterValidator(validate_image),
 ]
 
-# 根据 type 直接选择要校验的分支，错误信息也更聚焦。
 ContentBlock = Annotated[
     TextContent | ImageBlock,
     Field(discriminator="type"),
@@ -118,7 +117,7 @@ class Message(BaseModel):
 
     @property
     def text_content(self) -> str:
-        """纯文字视图。"""
+        """按原顺序提取文本，忽略图片。"""
         if isinstance(self.content, str):
             return self.content
 
@@ -126,29 +125,9 @@ class Message(BaseModel):
 
 
 class ToolCall(BaseModel):
-    """
-    统一的工具调用对象。
+    """内部使用参数字典，协议中的 function.arguments 则是 JSON 字符串。
 
-    内部格式：
-        {
-            "id": "call_001",
-            "name": "get_weather",
-            "args": {"city": "北京"},
-            "error": None,
-        }
-
-    外部格式：
-        {
-            "id": "call_001",
-            "type": "function",
-            "function": {
-                "name": "get_weather",
-                "arguments": '{"city": "北京"}',
-            },
-        }
-
-    外部格式中的 arguments 是 JSON 字符串；
-    内部格式中的 args 是 Python 字典。
+    解析失败时保留原始参数和错误信息，以便回放调用并返回配对的错误结果。
     """
 
     id: str
@@ -172,9 +151,8 @@ class ToolCall(BaseModel):
 
     @staticmethod
     def _parse_arguments(raw: Any) -> tuple[dict[str, Any], str | None]:
-        """将工具参数转换为字典，并返回解析错误。"""
+        """解析工具参数。失败时返回空字典和错误原因，调用方需检查错误后再执行。"""
 
-        # 参数已经是字典，不需要再解析
         if isinstance(raw, dict):
             try:
                 _validate_json_value(raw)
@@ -182,14 +160,12 @@ class ToolCall(BaseModel):
                 return {}, f"Invalid JSON arguments: {exc}"
             return raw, None
 
-        # 不支持其他非字符串类型
         if not isinstance(raw, str):
             return {}, (
                 "Tool arguments must be a JSON string or dict, "
                 f"got {type(raw).__name__}"
             )
 
-        # 空字符串不是合法的 JSON 参数
         if not raw.strip():
             return {}, "Malformed JSON arguments: empty string"
 
@@ -198,7 +174,6 @@ class ToolCall(BaseModel):
         except ValueError as exc:
             return {}, f"Malformed JSON arguments: {exc}"
 
-        # 工具参数必须是 JSON 对象，不能是数组、数字等
         if not isinstance(parsed, dict):
             return {}, (
                 "Tool arguments must be a dict, " f"got {type(parsed).__name__}"
@@ -213,17 +188,12 @@ class ToolCall(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _normalize_wire_dict(cls, data: Any) -> Any:
-        """
-        将外部工具调用格式转换成内部格式。
-
-        如果输入已经是内部格式，则直接交给 Pydantic 校验。
-        """
+        """兼容协议字典和 SDK 对象，内部格式直接交给字段校验器。"""
         if not (isinstance(data, dict) and "function" in data and "name" not in data):
             return data
 
         fn = data["function"]
 
-        # function 可以是字典，也可以是具有相应属性的对象
         if isinstance(fn, dict):
             name = fn.get("name", "")
             raw_args = fn.get("arguments")
@@ -260,7 +230,7 @@ class ToolCall(BaseModel):
         }
 
     def to_history_wire_dict(self) -> dict[str, Any]:
-        """回放供应商返回的工具调用；不表示该调用可以执行。"""
+        """回放历史调用时保留原始参数，即使该调用未通过执行校验。"""
         if self.error is None:
             return self.to_wire_dict()
         if not isinstance(self.raw_arguments, str):
@@ -273,7 +243,7 @@ class ToolCall(BaseModel):
 
 
 class TurnOutcome(str, Enum):
-    """Provider 中立的单轮终止原因（对标 pig-llm）。"""
+    """不同模型供应商共用的单轮终止原因。"""
 
     COMPLETED = "completed"
     REFUSAL = "refusal"
@@ -311,10 +281,11 @@ _ERROR_REASONS = {"error", "failed", "failure", "provider_error", "insufficient_
 def normalize_finish_reason(
     reason: str | None, has_tool_calls: bool = False, *, has_refusal: bool = False
 ) -> TurnOutcome:
-    """归一化各厂商私有 finish_reason 为中立枚举。"""
+    """结合结束标记、工具调用和拒答内容判定本轮终态。"""
     if reason is None:
         return TurnOutcome.UNKNOWN
     norm = reason.strip().lower().rsplit(".", maxsplit=1)[-1]
+    # 有拒答内容时，即使供应商同时返回工具调用，也不能派发执行。
     if norm == "refusal" or (has_refusal and (norm in _COMPLETED_REASONS or norm in _TOOL_REASONS)):
         return TurnOutcome.REFUSAL
     if norm in _COMPLETED_REASONS:
@@ -333,7 +304,7 @@ def normalize_finish_reason(
 
 
 class Response(BaseModel):
-    """统一响应：文本 + 工具调用 + usage + reasoning。"""
+    """模型的一次完整响应，包含正文、工具调用、推理内容和用量。"""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -352,7 +323,6 @@ class Response(BaseModel):
 
     @property
     def outcome(self) -> TurnOutcome:
-        """中立化的终止状态。"""
         return normalize_finish_reason(self.finish_reason, bool(self.tool_calls), has_refusal=bool(self.refusal))
 
     def to_message(
@@ -360,7 +330,7 @@ class Response(BaseModel):
         role: MessageRole = "assistant",
         stop_reason: str | None = None,
     ) -> Message:
-        """将模型层完整响应直接转换为标准 Message 实体，彻底消除调度层手动累加拼装。"""
+        """转换为会话消息，同时保留原始结束标记和供调度层判断的终态。"""
         meta: dict[str, Any] = {}
         meta["model"] = self.model
         if self.finish_reason is not None:
@@ -377,10 +347,21 @@ class Response(BaseModel):
         return Message(role=role, content=self.content, metadata=meta)
 
 
+class ToolCallDelta(BaseModel):
+    """一次工具调用的增量，arguments 可能只是 JSON 字符串的一部分。"""
+
+    index: int = Field(ge=0)
+    id: str | None = None
+    name: str | None = None
+    arguments: str | None = None
+
+
 class StreamChunk(BaseModel):
-    """流式增量块：文本增量 + 末块携带完整 tool_calls 与终态已拼装好的 Response。"""
+    """统一的流式增量。tool_calls 和 response 兼容已聚合的输入。"""
 
     content: str
+    model: str | None = None
+    tool_call_deltas: list[ToolCallDelta] | None = None
     finish_reason: str | None = None
     tool_calls: list[ToolCall] | None = None
     usage: dict[str, int] | None = None
@@ -389,10 +370,12 @@ class StreamChunk(BaseModel):
 
     @property
     def outcome(self) -> TurnOutcome | None:
+        """仅依据当前块推断，整轮终态以聚合结果为准。"""
         if self.response is not None:
             return self.response.outcome
         if self.finish_reason is None and not self.tool_calls:
             return None
         return normalize_finish_reason(
-            self.finish_reason, bool(self.tool_calls), has_refusal=bool((self.metadata or {}).get("refusal"))
+            self.finish_reason, bool(self.tool_calls or self.tool_call_deltas),
+            has_refusal=bool((self.metadata or {}).get("refusal"))
         )

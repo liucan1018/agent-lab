@@ -1,4 +1,4 @@
-"""Core protocol definitions and type aliases for agent runtime."""
+"""运行时依赖的模型客户端和上下文管理接口。"""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from llm.models import Message, Response, StreamChunk
 
 @runtime_checkable
 class LLMProtocol(Protocol):
-    """LLM 客户端契约协议，支持流式与单次异步调用。"""
+    """模型客户端需支持异步流式请求和单次请求。"""
 
     async def achat(
         self,

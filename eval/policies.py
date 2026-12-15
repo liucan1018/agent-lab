@@ -11,10 +11,10 @@ class FullContext(ContextManager):
 
 
 class RollingSummaryContext(ContextManager):
-    """After crossing the budget, update the summary whenever the tail advances."""
+    """首次超过预算后，每当保留尾部的起点前移就更新摘要。"""
 
     def __init__(self, *, tool_schema_tokens: int = 0, **kwargs):
-        # Only the epoch policy replaces large tool results with previews.
+        # 只有 epoch 策略将过长的工具结果替换为预览。
         kwargs["results_dir"] = None
         super().__init__(**kwargs)
         self.tool_schema_tokens = tool_schema_tokens
@@ -23,7 +23,7 @@ class RollingSummaryContext(ContextManager):
         return has_cache or tokens + self.tool_schema_tokens > self.budget_threshold
 
     def record_usage(self, usage: dict | None) -> None:
-        # This baseline uses the fixed heuristic for both its budget and tail.
+        # 此基线使用固定比例估算预算和保留范围，避免实际用量改变估算。
         pass
 
 

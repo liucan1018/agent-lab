@@ -1,10 +1,4 @@
-"""对话转录本自愈与断头保护引擎：保证每一条 Assistant 工具调用均有且仅有一条紧邻的工具结果。
-
-对齐 Tau (tau_agent.tool_history) 与 Pi 架构，采用三阶段状态机：
-1. Phase 1: 预留就近配对（防止同名 ID 误抢夺）；
-2. Phase 2: 贪心匹配或合成中断结果（"Tool call interrupted by user"）；
-3. Phase 3: 重构转录本、孤儿结果丢弃与保序重排。
-"""
+"""修复模型请求中的工具调用配对，保留原始会话记录。"""
 
 from __future__ import annotations
 
@@ -26,7 +20,7 @@ __all__ = [
 
 @dataclass(frozen=True, slots=True)
 class ToolHistoryRepair:
-    """修复后的合法转录本以及结构化诊断计数。"""
+    """修复后的消息及各类变更计数。"""
 
     messages: tuple[Message, ...]
     changed: bool = False
@@ -75,7 +69,7 @@ def _call_id(call: dict[str, Any]) -> str:
 
 
 def repair_tool_history(messages: Sequence[Message]) -> ToolHistoryRepair:
-    """对会话历史进行确定性拓扑自愈，确保所有工具调用均合法闭合。"""
+    """按调用顺序重建相邻的结果消息，缺失时补入中断结果。"""
     call_occurrences: list[tuple[tuple[int, int], dict[str, Any], int]] = []
     for msg_idx, message in enumerate(messages):
         calls = _get_tool_calls(message)
@@ -92,7 +86,7 @@ def repair_tool_history(messages: Sequence[Message]) -> ToolHistoryRepair:
     used_result_positions: set[int] = set()
     synthesized_results = 0
 
-    # ── Phase 1: 预留已就近配对的调用 (Reserve already-adjacent pairs) ──
+    # 先保留位置正确的配对，防止其他轮次重复使用同一个 ID 时抢走对应结果。
     for occurrence, call, expected_pos in call_occurrences:
         if expected_pos >= len(messages):
             continue
@@ -101,7 +95,6 @@ def repair_tool_history(messages: Sequence[Message]) -> ToolHistoryRepair:
             selected_results[occurrence] = (expected_pos, candidate)
             used_result_positions.add(expected_pos)
 
-    # ── Phase 2: 剩余调用贪心匹配或补齐中断结果 (Match remaining or synthesize) ──
     for occurrence, call, _ in call_occurrences:
         if occurrence in selected_results:
             continue
@@ -111,7 +104,7 @@ def repair_tool_history(messages: Sequence[Message]) -> ToolHistoryRepair:
         matched_pos: int | None = None
         matched_msg: Message | None = None
 
-        # 优先在调用之后寻找未被使用的真实结果
+        # 优先匹配调用之后的真实结果，再考虑其他未使用的同 ID 结果。
         for cand_pos, cand_msg in candidates:
             if cand_pos in used_result_positions:
                 continue
@@ -122,7 +115,6 @@ def repair_tool_history(messages: Sequence[Message]) -> ToolHistoryRepair:
                 matched_pos, matched_msg = cand_pos, cand_msg
                 break
 
-        # 次优：任意未使用的结果
         if matched_msg is None:
             for cand_pos, cand_msg in candidates:
                 if cand_pos not in used_result_positions:
@@ -133,7 +125,6 @@ def repair_tool_history(messages: Sequence[Message]) -> ToolHistoryRepair:
             selected_results[occurrence] = (matched_pos, matched_msg)
             used_result_positions.add(matched_pos)
         else:
-            # 补齐中断结果
             tool_name = call.get("name") or call.get("function", {}).get("name")
             meta: dict[str, Any] = {"tool_call_id": call_id, "is_error": True}
             if tool_name:
@@ -146,7 +137,6 @@ def repair_tool_history(messages: Sequence[Message]) -> ToolHistoryRepair:
             selected_results[occurrence] = (None, synthetic)
             synthesized_results += 1
 
-    # ── Phase 3: 重建转录本、孤儿丢弃与保序重排 ──
     repaired: list[Message] = []
     all_called_ids = {str(call.get("id", "")) for _, call, _ in call_occurrences}
     dropped_orphan_results = 0
@@ -162,7 +152,7 @@ def repair_tool_history(messages: Sequence[Message]) -> ToolHistoryRepair:
                 else:
                     dropped_duplicate_results += 1
                 continue
-            # 已使用的工具结果将在对应的 assistant 消息之后紧跟插入，此处跳过
+            # 选中的结果统一插在对应助手消息之后，原位置无需保留。
             continue
 
         repaired.append(message)
@@ -191,11 +181,7 @@ def repair_tool_history(messages: Sequence[Message]) -> ToolHistoryRepair:
 
 
 def clean_provider_context(messages: Sequence[Message]) -> list[Message]:
-    """清洗会话历史以严格满足主流大模型 Provider 的上下文契约。
-
-    1. 剥离无正文且以异常中断结尾的终端 assistant 失败轮次（避免 OpenAI/Anthropic 400）；
-    2. 串联 repair_tool_history 拓扑修复，自动补齐断头调用并安全丢弃孤儿结果。
-    """
+    """过滤中断后既无正文又无工具调用的空回复，再修复工具配对。"""
     replayable = tuple(
         m
         for m in messages

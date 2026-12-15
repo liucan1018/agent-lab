@@ -1,23 +1,34 @@
-"""工具注册表 —— 持有工具集合，按名字查表与执行。"""
+"""注册工具，协调单次调用与批量调用的并发访问。"""
 
 from __future__ import annotations
 
-import asyncio
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
+from core.scheduler.executor import execute
+from core.scheduler.resources import Access, WorkspaceLockManager
+from core.scheduler.rwlock import AsyncRWLock
+from core.tools.core import _is_cancelled
 from core.tools import Tool, ToolResult, tool
 
 __all__ = ["Tool", "ToolRegistry", "ToolResult", "tool"]
 
 
 class ToolRegistry:
-    """工具注册表：持有工具集合，按名字查表与执行。"""
+    """同一注册表限制本地并发，共享工作区的注册表还会协调文件访问。"""
 
-    def __init__(self):
+    def __init__(
+        self, *, max_concurrency: int = 8, lock_manager: WorkspaceLockManager | None = None
+    ):
+        self.lock_manager = lock_manager or WorkspaceLockManager()
+        self._lock = AsyncRWLock(max_concurrency)
         self._tools: dict[str, Tool] = {}
-        self._unfinished_writes: set[Tool] = set()
+        self._unfinished_writes = self.lock_manager._unfinished_writes
+
+    @property
+    def max_concurrency(self) -> int:
+        return self._lock.limit
 
     def register(self, tool: Tool) -> None:
         self._tools[tool.name] = tool
@@ -46,24 +57,55 @@ class ToolRegistry:
         on_update: Callable[[Any], None] | None = None,
         tool_call_id: str | None = None,
     ) -> ToolResult:
-        """执行单个 tool 调用。
+        """接受工具名与参数、调用元组、ToolCall 或协议字典，校验失败时返回错误结果。"""
+        if _is_cancelled(signal):
+            return ToolResult(ok=False, error="Tool call interrupted by user")
 
-        支持多种入参形式：
-        1. 原生结构化传参: execute_tool(name="add", args={"a": 1})
-        2. 元组传参: execute_tool(("add", {"a": 1})) 或 execute_tool(("add", {"a": 1}, on_update))
-        3. 实体传参: execute_tool(ToolCall(id=..., name="add", args={"a": 1}))
-        4. 字典传参: execute_tool({"name": "add", "args": {"a": 1}})
-        5. 协议传参: execute_tool({"function": {"name": "add", "arguments": "..."}})
-        任何错误都转成 ToolResult，永不抛。
-        """
-        if signal is not None:
-            is_canc = getattr(signal, "is_cancelled", None)
-            cancelled = (
-                is_canc() if callable(is_canc) else getattr(signal, "cancelled", False)
-            )
-            if cancelled:
+        prepared = self._prepare(tool_call, name, args, on_update, tool_call_id)
+        if isinstance(prepared, ToolResult):
+            return prepared
+        target, final_args, on_update, tool_call_id = prepared
+        final_args = dict(final_args)
+        access = self._access(target, final_args)
+        check = None if signal is None else lambda: _is_cancelled(signal)
+        # 委派时独占父注册表，工作区锁留给子代理按实际工具获取。
+        async with self._lock.hold(not target.delegates, check) as acquired:
+            if not acquired:
                 return ToolResult(ok=False, error="Tool call interrupted by user")
+            if target.delegates:
+                return await target.execute(final_args, signal, on_update, tool_call_id)
+            async with self.lock_manager.hold(access, target.name, check) as lease:
+                if isinstance(lease, str):
+                    return ToolResult(ok=False, error=lease)
+                # 排队期间符号链接等可能改变指向，取得锁后重新核对目标。
+                if access.path is not None and self._access(target, final_args) != access:
+                    return ToolResult(ok=False, error="File resource changed while waiting for lock")
+                return await target.execute(
+                    final_args, signal=signal, on_update=on_update, tool_call_id=tool_call_id,
+                    file_locked=access.path is not None, on_detach=lease.detach,
+                )
 
+    @staticmethod
+    def _access(target: Tool, args: dict[str, Any]) -> Access:
+        if target.file_resource is not None:
+            try:
+                path = target.file_resource(args)
+                if path is not None:
+                    path = path.resolve()
+                    # 硬链接允许多个路径指向同一文件，按单一路径加锁会漏掉冲突。
+                    if not path.exists() or (path.is_file() and path.stat().st_nlink == 1):
+                        return Access(target.is_parallel_safe, path)
+            except Exception:
+                # 路径无法解析时扩大锁范围，参数错误仍由工具校验并报告。
+                pass
+        return Access(target.is_parallel_safe)
+
+    def _prepare(
+        self, tool_call: Any, name: str | None = None,
+        args: dict[str, Any] | str | None = None,
+        on_update: Callable[[Any], None] | None = None,
+        tool_call_id: str | None = None,
+    ) -> tuple[Tool, dict[str, Any], Callable[[Any], None] | None, str | None] | ToolResult:
         target_name = name
         target_args = args
 
@@ -130,22 +172,7 @@ class ToolRegistry:
             return ToolResult(
                 ok=False, error=f"Unknown tool '{target_name}'. Available: {available}"
             )
-        # 全局写屏障：若有同步写工具（含已注销或被替换实例）的后台线程仍在运行，
-        # 在其退出前阻止注册表发起任何后续工具调用，防止读到半写状态或并发破坏共享资源。
-        for previous in tuple(self._unfinished_writes):
-            if previous.has_unfinished_worker:
-                return ToolResult(ok=False, error=f"Tool '{previous.name}' is still running")
-            self._unfinished_writes.discard(previous)
-        try:
-            return await target.execute(
-                final_args,
-                signal=signal,
-                on_update=on_update,
-                tool_call_id=tool_call_id,
-            )
-        finally:
-            if target.has_unfinished_worker:
-                self._unfinished_writes.add(target)
+        return target, final_args, on_update, tool_call_id
 
     async def execute_batch(
         self,
@@ -155,25 +182,11 @@ class ToolRegistry:
         on_update_factory: (
             Callable[[int, Any], Callable[[Any], None] | None] | None
         ) = None,
+        *,
+        requires: Mapping[int, Iterable[int]] | None = None,
     ) -> list[ToolResult]:
-        """批量执行工具调用（全员只读并发；只要包含一个写入则整批保序串行，防止因果时序倒置）。"""
-        if not tool_calls:
-            return []
-
-        def _get_name(tc: Any) -> str:
-            if isinstance(tc, tuple) and len(tc) >= 2:
-                return str(tc[0])
-            if isinstance(tc, dict):
-                if "function" in tc:
-                    return str((tc.get("function") or {}).get("name", ""))
-                return str(tc.get("name", ""))
-            if tc is not None:
-                name_attr = getattr(
-                    tc, "name", None
-                )  # pyright: ignore[reportAttributeAccessIssue]
-                if name_attr is not None:
-                    return str(name_attr)
-            return ""
+        """按输入顺序返回结果。requires 用从零开始的下标指定必须成功的前置调用。"""
+        tool_calls = tuple(tool_calls)
 
         def _get_update_cb(idx: int, tc: Any) -> Callable[[Any], None] | None:
             if isinstance(tc, tuple) and len(tc) >= 3 and callable(tc[2]):
@@ -184,60 +197,18 @@ class ToolRegistry:
                 return on_update_factory(idx, tc)
             return None
 
-        # 检查这批工具中是否包含任何不安全的写工具（或未知工具）
-        has_sequential = any(
-            (t := self._tools.get(_get_name(tc))) is None or not t.is_parallel_safe
-            for tc in tool_calls
-        )
-
-        if has_sequential:
-            # 只要包含一个写操作，整批严格按大模型输出的原始顺序串行执行，确保因果顺序绝对正确
-            results = []
-            for i, tc in enumerate(tool_calls):
-                if signal is not None:
-                    is_canc = getattr(signal, "is_cancelled", None)
-                    cancelled = (
-                        is_canc()
-                        if callable(is_canc)
-                        else getattr(signal, "cancelled", False)
-                    )
-                    if cancelled:
-                        results.append(
-                            ToolResult(ok=False, error="Tool call interrupted by user")
-                        )
-                        continue
-                results.append(
-                    await self.execute_tool(
-                        tc, signal=signal, on_update=_get_update_cb(i, tc)
-                    )
-                )
-            return results
-
-        # 检查是否在并发开始前已经被取消
-        if signal is not None:
-            is_canc = getattr(signal, "is_cancelled", None)
-            cancelled = (
-                is_canc() if callable(is_canc) else getattr(signal, "cancelled", False)
+        accesses = []
+        for tc in tool_calls:
+            prepared = self._prepare(tc)
+            accesses.append(
+                Access(False) if isinstance(prepared, ToolResult)
+                else self._access(prepared[0], prepared[1])
             )
-            if cancelled:
-                return [
-                    ToolResult(ok=False, error="Tool call interrupted by user")
-                    for _ in tool_calls
-                ]
 
-        # 全部都是只读安全工具时，结构化安全并发执行（支持打断时即时收敛子任务）
-        tasks = [
-            asyncio.create_task(
-                self.execute_tool(tc, signal=signal, on_update=_get_update_cb(i, tc))
+        async def run(i: int) -> ToolResult:
+            tc = tool_calls[i]
+            return await self.execute_tool(
+                tc, signal=signal, on_update=_get_update_cb(i, tc)
             )
-            for i, tc in enumerate(tool_calls)
-        ]
-        try:
-            return list(await asyncio.gather(*tasks))
-        except (asyncio.CancelledError, Exception):
-            pending = [t for t in tasks if not t.done()]
-            for t in pending:
-                t.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-            raise
+
+        return await execute(accesses, run, self._lock.limit, requires)

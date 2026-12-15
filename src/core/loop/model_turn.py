@@ -1,4 +1,4 @@
-"""模型推理轮次：转译底层高阶 StreamEvent，并按 AutoRetryPolicy 执行可中断指数退避重试。"""
+"""将模型响应流转换为消息事件，处理取消和重试。"""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ async def _assistant_turn(
     context_manager: ContextManagerProtocol | Any | None = None,
     retry_policy: AutoRetryPolicy | None = None,
 ) -> AsyncIterator[Event]:
-    """专职大模型推理车间：纯粹转译模型层产出的高阶 StreamEvent（对标 Tau 并支持智能重试退避）。"""
+    """流式输出一轮助手消息，重试期间允许取消。"""
     policy = retry_policy or AutoRetryPolicy(max_retries=0)
     attempt = 0
 
@@ -52,7 +52,7 @@ async def _assistant_turn(
         event_stream: Any
         call_kwargs: dict[str, Any] = {}
         if getattr(llm, "supports_retry_override", False):
-            # core/loop 的 AutoRetryPolicy 统一接管重试，禁用 SDK 隐式重试以防乘法放大并保证零延迟取消
+            # 由主循环统一重试，避免与 SDK 的重试次数相乘。
             call_kwargs["max_retries"] = 0
         astream_fn = getattr(llm, "astream_events", None)
         if callable(astream_fn):
@@ -129,7 +129,6 @@ async def _assistant_turn(
                 yield MessageEnd(ev.message)
 
         if error_event is not None:
-            # 1. 用户主动取消信号触发，直接终止，绝不重试
             if signal is not None and signal.is_cancelled():
                 while events_yielded:
                     has_emitted_start = True
@@ -142,7 +141,7 @@ async def _assistant_turn(
             exc = error_event.exc
             err_msg = str(exc) if exc is not None else str(error_event.error.content)
 
-            # 2. 判定是否满足重试条件 (尚未向下游发出增量、未超过最大重试次数且属于可重试瞬时异常)
+            # 已发出的增量无法撤回，此时重试会让订阅者收到重复内容。
             if (
                 not has_emitted_output
                 and exc is not None
@@ -166,7 +165,7 @@ async def _assistant_turn(
                     error_message=err_msg,
                 )
 
-                # 可中断的延迟等待（优先使用取消回调零延迟唤醒，回退短轮询）
+                # 优先用取消回调唤醒等待者，缺少回调时改用轮询。
                 sleep_sec = delay_ms / 1000.0
                 cancelled_during_wait = False
                 if signal is not None:

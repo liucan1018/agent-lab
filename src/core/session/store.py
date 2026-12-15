@@ -1,5 +1,5 @@
 # pyright: reportUnusedCallResult=false, reportAttributeAccessIssue=false
-"""会话仓库：root 目录下 create / list / open / delete（pig-mono SessionManager 的裁剪版）。"""
+"""管理工作区内会话文件的创建、查找、分叉和清理。"""
 
 from __future__ import annotations
 
@@ -20,17 +20,22 @@ from .storage import _session_file_lock
 
 
 class SessionMeta(BaseModel):
-    """会话元信息（list() 用）。"""
+    """列出会话时使用的元数据。"""
 
     id: str
     path: Path
     created_at: str
     entries: int
     name: str | None = None
+    pinned: bool = False
+    archived: bool = False
+    manual_title: bool = False
+    updated_at: str | None = None
+    compaction_floor: str | None = None
 
 
 class SessionStore:
-    """会话仓库：一个会话一个 <workspace/root>/<id>.jsonl 文件（pig-mono 式 workspace 隔离）。"""
+    """每个会话对应一个以会话 ID 命名的 JSONL 文件。"""
 
     def __init__(
         self,
@@ -54,7 +59,7 @@ class SessionStore:
                     yield path
 
     def create(self) -> Session:
-        """新会话：写 <root>/<id>.jsonl（不含 system）。Session.cwd = workspace。"""
+        """创建绑定当前工作区的会话，首次保存时写入文件。"""
         self.root.mkdir(parents=True, exist_ok=True)
         while True:
             sid = f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid4().hex[:8]}"
@@ -69,7 +74,7 @@ class SessionStore:
                 return session
 
     def list(self) -> list[SessionMeta]:
-        """全部会话，按 created_at 倒序（新→旧）。损坏/缺字段文件跳过。"""
+        """按创建时间倒序列出会话，跳过损坏或缺少必要字段的文件。"""
         metas: list[SessionMeta] = []
         for f in self._session_files():
             try:
@@ -85,7 +90,8 @@ class SessionStore:
                 created_at = header.get("createdAt") or header.get("created_at")
                 if not isinstance(sid, str) or not sid or created_at is None:
                     continue
-                header_meta = header.get("metadata") if isinstance(header.get("metadata"), dict) else {}
+                metadata = header.get("metadata")
+                header_meta = metadata if isinstance(metadata, dict) else {}
                 raw_name = (
                     header.get("name")
                     or header.get("title")
@@ -93,6 +99,15 @@ class SessionStore:
                     or header_meta.get("title")
                 )
                 session_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+                pinned = bool(header_meta.get("pinned", False))
+                archived = bool(header_meta.get("archived", False))
+                manual_title = bool(header_meta.get("manual_title", False))
+                floor = header_meta.get("compaction_floor")
+                compaction_floor = floor if isinstance(floor, str) else None
+                try:
+                    mtime = str(f.stat().st_mtime)
+                except OSError:
+                    mtime = str(created_at)
                 metas.append(
                     SessionMeta(
                         id=sid,
@@ -100,6 +115,11 @@ class SessionStore:
                         created_at=str(created_at),
                         entries=entries,
                         name=session_name,
+                        pinned=pinned,
+                        archived=archived,
+                        manual_title=manual_title,
+                        updated_at=mtime,
+                        compaction_floor=compaction_floor,
                     )
                 )
             except (ValueError, OSError):
@@ -114,7 +134,7 @@ class SessionStore:
         return metas
 
     def _resolve(self, id_or_prefix: str) -> Path:
-        """全 id 或唯一前缀 → 文件路径；未找到/歧义 → ValueError。"""
+        """按完整 ID 或唯一前缀查找文件，缺失或匹配多项时抛出 ValueError。"""
         if not id_or_prefix.strip():
             raise ValueError("A session ID or nonempty prefix is required")
 
@@ -139,7 +159,7 @@ class SessionStore:
         return Session.load(self._resolve(id_or_prefix), workspace=self.workspace)
 
     def delete(self, id_or_prefix: str) -> None:
-        """删除会话文件及其关联产物（.lock、tool-results 与衍生子代理会话）。未找到 → ValueError。"""
+        """删除会话文件并尝试清理关联资源，找不到会话时抛出 ValueError。"""
         path = self._resolve(id_or_prefix)
         session_id: str | None = None
         lock = _session_file_lock(path)
@@ -191,7 +211,7 @@ class SessionStore:
                     shutil.rmtree(child_results)
 
     def fork(self, id_or_prefix: str, entry_id: str) -> Session:
-        """从某会话 entry 分叉：复制根→entry 路径为新会话（新 id/路径，独立演化）。"""
+        """将根到指定条目的路径复制为独立会话。"""
         src = self.open(id_or_prefix)
         new_path = self.root / f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid4().hex[:8]}.jsonl"
         return src.fork(entry_id, new_path=new_path)

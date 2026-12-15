@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import fnmatch
+import hashlib
 from pathlib import Path, PurePosixPath
 
 from core.tools import Tool, tool
@@ -20,7 +21,7 @@ from ._workspace import (
 )
 
 MAX_READ_LINES = 400
-MAX_READ_FILE_BYTES = 10 * 1024 * 1024  # 单文件读取上限 10MB，防止大日志 OOM
+MAX_READ_FILE_BYTES = 10 * 1024 * 1024  # 限制单文件读取量，避免大日志占满内存。
 MAX_LIST_ENTRIES = 200
 MAX_FIND_RESULTS = 200
 MAX_DIFF_LINES = 120
@@ -46,7 +47,7 @@ def _unified_diff(before: str, after: str, rel_path: str) -> str:
 
 
 def _matches_find_pattern(rel_posix: str, filename: str, pattern: str) -> bool:
-    """兼容简单通配（*.py）与含路径/双星号 glob（src/*.py, **/*.md）。"""
+    """兼容文件名通配符和带路径或双星号的匹配模式。"""
     normalized = pattern.replace("\\", "/")
     if "/" not in normalized and "**" not in normalized:
         return fnmatch.fnmatch(filename, normalized)
@@ -56,8 +57,6 @@ def _matches_find_pattern(rel_posix: str, filename: str, pattern: str) -> bool:
 
 
 def make_ls_tool(workspace: Path) -> Tool:
-    """列出工作区目录内容。"""
-
     @tool(
         name="ls",
         is_parallel_safe=True,
@@ -93,7 +92,7 @@ def make_ls_tool(workspace: Path) -> Tool:
 
 
 def make_find_tool(workspace: Path) -> Tool:
-    """按 glob 模式查找工作区文件（目录层级剪枝，跳过 node_modules/.venv/.git 等大目录）。"""
+    """按通配模式查找文件，跳过被忽略的目录。"""
 
     @tool(
         name="find",
@@ -130,11 +129,21 @@ def make_find_tool(workspace: Path) -> Tool:
     return find
 
 
+def _write_resource(workspace: Path, path: str) -> Path | None:
+    from ..web.checkpoints import ACTIVE_TASK_CONTEXT
+
+    # 受管写入共用检查点清单和配额，即使目标文件不同也要串行执行。
+    if ACTIVE_TASK_CONTEXT.get() is not None:
+        return None
+    return resolve_workspace_path(workspace, path)
+
+
 def make_read_file_tool(workspace: Path) -> Tool:
     """按行号范围流式读取工作区文本文件（带文件大小保护）。"""
 
     @tool(
         name="read_file",
+        file_resource=lambda args: resolve_workspace_path(workspace, args["path"]),
         is_parallel_safe=True,
         prompt_snippet="Read file contents with 1-based line numbers",
         prompt_guidelines=["Always read a file before editing it to ensure exact context"],
@@ -191,26 +200,54 @@ def make_read_file_tool(workspace: Path) -> Tool:
     return read_file
 
 
-def make_write_file_tool(workspace: Path) -> Tool:
-    """原子创建或覆盖工作区内的文本文件。"""
+def _write_text(target: Path, rel: str, content: str, *, encoding: str, original: str | None = None) -> None:
+    from ..web.checkpoints import ACTIVE_TASK_CONTEXT, FileModifiedExternallyError
 
+    ctx = ACTIVE_TASK_CONTEXT.get()
+    if ctx is None:
+        atomic_write_text(target, content, encoding=encoding)
+        return
+
+    has_expected = rel in ctx.expected_file_fingerprints
+    expected = ctx.expected_file_fingerprints.pop(rel, None)
+    if original is not None:
+        # 编辑期间文件仍可能变化，提交前需同时核对审批和读取时的指纹。
+        read_sha = hashlib.sha256(original.encode(encoding)).hexdigest()
+        if has_expected and expected != read_sha:
+            raise FileModifiedExternallyError(f"文件 '{rel}' 在审批等待期间已被外部修改，旧审批已失效。")
+        expected = read_sha
+        has_expected = True
+    ctx.manager.write_managed_bytes(
+        ctx.task_id, rel, content.encode(encoding), expected_sha256=expected, has_expected_sha256=has_expected
+    )
+
+
+def make_write_file_tool(workspace: Path) -> Tool:
     @tool(
         name="write_file",
+        file_resource=lambda args: _write_resource(workspace, args["path"]),
         is_parallel_safe=False,
         prompt_snippet="Create a new file or overwrite an existing file in the workspace",
         prompt_guidelines=["Prefer edit_file over write_file for targeted edits to existing files"],
     )
     def write_file(path: str, content: str) -> str:
         """Create or overwrite a text file inside the workspace (creates parent directories automatically)."""
+        from ..web.checkpoints import ACTIVE_TASK_CONTEXT
+
+        ctx = ACTIVE_TASK_CONTEXT.get()
+        if ctx is not None and ctx.mode in ("ask", "plan"):
+            raise PermissionError(f"Write blocked: current mode '{ctx.mode}' is read-only.")
+
         target = resolve_workspace_path(workspace, path)
         if target.exists() and target.is_dir():
             raise IsADirectoryError(f"Cannot overwrite directory: {path}")
 
         rel = to_relative_posix(workspace, target)
+
         existed = target.exists()
         before = read_text_safely(target) if existed and not is_probably_binary(target) else ""
 
-        atomic_write_text(target, content, encoding="utf-8")
+        _write_text(target, rel, content, encoding="utf-8")
         line_count = len(content.splitlines())
         byte_count = len(content.encode("utf-8"))
 
@@ -223,10 +260,11 @@ def make_write_file_tool(workspace: Path) -> Tool:
 
 
 def make_edit_file_tool(workspace: Path) -> Tool:
-    """对工作区文件执行严格 UTF-8 校验、保留换行符的原子精确文本替换并返回 unified diff。"""
+    """严格按 UTF-8 解码，精确替换文本并返回统一格式的差异。"""
 
     @tool(
         name="edit_file",
+        file_resource=lambda args: _write_resource(workspace, args["path"]),
         is_parallel_safe=False,
         prompt_snippet="Replace exact text snippets in an existing workspace file",
         prompt_guidelines=[
@@ -240,6 +278,12 @@ def make_edit_file_tool(workspace: Path) -> Tool:
         replace_all: bool = False,
     ) -> str:
         """Replace old_text with new_text in a workspace file. Fails if old_text is not found or ambiguous."""
+        from ..web.checkpoints import ACTIVE_TASK_CONTEXT
+
+        ctx = ACTIVE_TASK_CONTEXT.get()
+        if ctx is not None and ctx.mode in ("ask", "plan"):
+            raise PermissionError(f"Edit blocked: current mode '{ctx.mode}' is read-only.")
+
         if not old_text:
             raise ValueError("old_text must not be empty")
         target = resolve_workspace_path(workspace, path)
@@ -251,12 +295,13 @@ def make_edit_file_tool(workspace: Path) -> Tool:
             raise ValueError(f"Refusing to edit binary file: {path}")
 
         rel = to_relative_posix(workspace, target)
+
         before, encoding = read_text_strict(target)
 
         effective_old = old_text
         effective_new = new_text
         occurrences = before.count(effective_old)
-        # 兼容 Windows CRLF 文件：若调用方传入 LF 片段，则自动按原文件 CRLF 匹配与替换以保留行尾风格
+        # 模型可能只返回 LF，匹配和替换时沿用源文件的 CRLF 换行。
         if occurrences == 0 and "\r\n" in before and "\r\n" not in old_text and "\n" in old_text:
             crlf_old = old_text.replace("\n", "\r\n")
             crlf_occurrences = before.count(crlf_old)
@@ -280,7 +325,7 @@ def make_edit_file_tool(workspace: Path) -> Tool:
             if replace_all
             else before.replace(effective_old, effective_new, 1)
         )
-        atomic_write_text(target, after, encoding=encoding)
+        _write_text(target, rel, after, encoding=encoding, original=before)
         diff = _unified_diff(before, after, rel)
         replaced_count = occurrences if replace_all else 1
         return f"Edited {rel} ({replaced_count} replacement(s)).\n{diff}"

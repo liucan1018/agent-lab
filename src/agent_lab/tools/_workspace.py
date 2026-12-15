@@ -67,7 +67,7 @@ def iter_workspace_files(
     *,
     ignored_dirs: frozenset[str] = DEFAULT_IGNORED_DIRS,
 ) -> Iterator[Path]:
-    """基于 os.walk 原地目录剪枝遍历工作区文件，避免进入 node_modules/.venv/.git 等大目录。"""
+    """遍历工作区文件，跳过忽略目录和越界链接。"""
     root = workspace.resolve()
     start = target.resolve()
     if start.is_file():
@@ -77,7 +77,7 @@ def iter_workspace_files(
 
     for dirpath, dirnames, filenames in os.walk(start, topdown=True, followlinks=False):
         current_dir = Path(dirpath)
-        # 原地剪枝：跳过忽略目录与指向工作区外的符号链接目录
+        # 必须原地修改目录列表，os.walk 才会跳过这些子树。
         kept_dirs: list[str] = []
         for dirname in sorted(dirnames):
             if dirname in ignored_dirs:
@@ -104,7 +104,7 @@ def iter_workspace_files(
 
 
 def is_probably_binary(path: Path, sample_bytes: int = 4096) -> bool:
-    """通过采样前若干字节检测 NUL 字节，粗判是否为二进制文件。"""
+    """采样文件头，根据是否含空字节初步判断二进制文件。"""
     try:
         with path.open("rb") as fh:
             chunk = fh.read(sample_bytes)
@@ -114,12 +114,12 @@ def is_probably_binary(path: Path, sample_bytes: int = 4096) -> bool:
 
 
 def read_text_safely(path: Path) -> str:
-    """按 UTF-8（兼容 BOM 与非 UTF-8 字符替换）安全读取只读展示文本。"""
+    """预览允许用替代字符显示无法解码的字节。"""
     return path.read_text(encoding="utf-8-sig", errors="replace")
 
 
 def read_text_strict(path: Path) -> tuple[str, str]:
-    """严格按 UTF-8 / UTF-8-SIG 读取待编辑文本，保留原始换行符，拒绝非 UTF-8 静默损坏。"""
+    """编辑前严格解码并保留换行符，避免把预览时的替代字符写回文件。"""
     raw = path.read_bytes()
     if raw.startswith(b"\xef\xbb\xbf"):
         encoding = "utf-8-sig"
@@ -137,7 +137,7 @@ def read_text_strict(path: Path) -> tuple[str, str]:
 
 
 def atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> None:
-    """原子写入文本文件（同目录临时文件 + fsync + os.replace，保留原始换行符并兼容 Windows 瞬态锁）。"""
+    """在同一目录写入临时文件后原子替换目标，保留换行符并重试 Windows 临时占用错误。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     data = content.encode(encoding)
     temp_path: Path | None = None

@@ -1,0 +1,442 @@
+.v04-run-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex-wrap: wrap;
+}
+.v04-run-actions .btn-xs svg.lucide {
+  width: 14px;
+  height: 14px;
+}
+
+/* 时间线实时进度条与未送达提醒 */
+.v04-live-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 0;
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, var(--border));
+  background: var(--bg-surface);
+  font-size: 13px;
+}
+.v04-live-main,
+.v04-live-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.v04-live-main small,
+.v04-live-meta small {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.v04-undelivered-banner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 10px 0;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 12px;
+}
+
+/* 分支操作、回退与搜索跳转高亮 */
+.v04-msg-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+}
+.v04-msg-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  opacity: 0.25;
+  transition: opacity 0.15s;
+}
+.msg-row:hover .v04-msg-actions,
+.msg-row:focus-within .v04-msg-actions {
+  opacity: 1;
+}
+.v04-msg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.v04-msg-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.v04-msg-btn svg.lucide {
+  width: 13px;
+  height: 13px;
+}
+.v04-msg-highlight .msg-bubble {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+/* 右侧任务与用量面板 */
+.v04-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  flex: none;
+}
+.v04-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.v04-tab svg.lucide {
+  width: 14px;
+  height: 14px;
+}
+.v04-tab.active {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  font-weight: 500;
+}
+.v04-panel-body {
+  flex: 1;
+  overflow: auto;
+  padding: 12px;
+}
+.v04-section-stack {
+  display: grid;
+  gap: 12px;
+}
+.v04-card {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px;
+  background: var(--bg-app);
+  display: grid;
+  gap: 10px;
+}
+.v04-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+.v04-activity-text {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+.v04-muted {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.v04-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 10px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.v04-kv-grid span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.v04-kv-grid svg.lucide {
+  width: 13px;
+  height: 13px;
+  color: var(--text-muted);
+}
+.v04-subblock {
+  display: grid;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.v04-subblock h4 {
+  margin: 0;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.v04-tool-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.v04-plan-steps {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+  display: grid;
+  gap: 4px;
+}
+.v04-file-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.v04-file-chips code {
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+}
+.v04-list {
+  display: grid;
+  gap: 8px;
+}
+.v04-list-item {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 8px 10px;
+  background: var(--bg-surface);
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+}
+.v04-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.v04-inline-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.v04-inline-actions .icon-btn {
+  width: 26px;
+  height: 26px;
+}
+.v04-pause-box {
+  display: grid;
+  gap: 8px;
+  flex: 1;
+}
+
+.status-pill.running {
+  background: var(--warn-soft);
+  color: var(--accent);
+}
+.status-pill.waiting_approval,
+.status-pill.stopping,
+.status-pill.steer-queued {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.status-pill.completed,
+.status-pill.steer-delivered {
+  background: var(--success-soft);
+  color: #2e9b6b;
+}
+.status-pill.error,
+.status-pill.aborted,
+.status-pill.steer-undelivered {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+/* 用量表与上下文计量条 */
+.v04-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  width: fit-content;
+}
+.v04-usage-wrap {
+  display: grid;
+  gap: 10px;
+}
+.v04-usage-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.v04-table-scroll {
+  overflow-x: auto;
+}
+.v04-usage-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.v04-usage-table th,
+.v04-usage-table td {
+  text-align: right;
+  padding: 6px 6px;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+.v04-usage-table th:first-child,
+.v04-usage-table td:first-child {
+  text-align: left;
+}
+.v04-usage-table th {
+  color: var(--text-muted);
+  font-weight: 500;
+}
+.v04-usage-table .total-row td {
+  font-weight: 600;
+  border-bottom: 0;
+}
+.v04-warn-note {
+  color: var(--warn);
+  font-weight: 400;
+  margin-left: 4px;
+}
+.v04-cost-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--bg-surface);
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+}
+.v04-meter {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  overflow: hidden;
+}
+.v04-meter-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+.v04-compact-box {
+  display: grid;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+/* 会话分组、归档切换与全文搜索命中 */
+.v04-archive-toggle {
+  display: inline-flex;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+.v04-session-group {
+  margin-bottom: 10px;
+}
+.v04-group-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  padding: 4px 8px;
+}
+.v04-search-head {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.v04-search-hits {
+  display: grid;
+  gap: 6px;
+  max-height: 52dvh;
+  overflow: auto;
+}
+.v04-hit-row {
+  text-align: left;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-app);
+  display: grid;
+  gap: 4px;
+}
+.v04-hit-row:hover {
+  background: var(--bg-hover);
+}
+.v04-hit-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+.v04-hit-head small {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.v04-hit-row p {
+  font-size: 12px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+/* 导出预览弹窗 */
+.v04-export-modal {
+  display: grid;
+  gap: 12px;
+}
+.v04-checkbox-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 13px;
+}
+.v04-checkbox-row label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.v04-export-scope {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.v04-export-preview {
+  margin: 0;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-code);
+  max-height: 38dvh;
+  overflow: auto;
+  font: 12px/1.55 var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 760px) {
+  .v04-kv-grid {
+    grid-template-columns: 1fr;
+  }
+  .v04-msg-actions {
+    opacity: 1;
+  }
+}

@@ -1,6 +1,4 @@
-"""
-统一在模型层维护 partial: Message，消化 Token 累加、首字启动、工具拼装、取消与异常包装。
-"""
+"""聚合单次模型请求的响应片段，生成消息快照和终态事件。"""
 
 from __future__ import annotations
 
@@ -8,6 +6,7 @@ import asyncio
 import inspect
 from collections.abc import AsyncIterator
 from contextlib import suppress
+from dataclasses import dataclass, field
 from typing import Any
 
 from .events import (
@@ -18,6 +17,7 @@ from .events import (
     StreamStartEvent,
     TextDeltaEvent,
     ThinkingDeltaEvent,
+    ToolCallDeltaEvent,
     ToolCallDoneEvent,
 )
 from .models import (
@@ -26,6 +26,7 @@ from .models import (
     Response,
     StreamChunk,
     ToolCall,
+    ToolCallDelta,
     TurnOutcome,
     normalize_finish_reason,
 )
@@ -37,15 +38,40 @@ class _StreamCancelled(Exception):
     pass
 
 
-class StreamAccumulator:
-    """流式累加器：维护单次请求的流式累加状态并输出高阶事件。"""
+@dataclass
+class _ToolCallBuffer:
+    id: str = ""
+    name: str = ""
+    arguments: list[str] = field(default_factory=list)
 
-    def __init__(self, role: MessageRole = "assistant") -> None:
+    def append(self, part: ToolCallDelta) -> None:
+        # 部分网关重复发送完整标识，参数片段则始终按到达顺序追加。
+        if part.id and part.id != self.id:
+            self.id += part.id
+        if part.name and part.name != self.name:
+            self.name += part.name
+        if part.arguments is not None:
+            self.arguments.append(part.arguments)
+
+    def build(self) -> ToolCall:
+        return ToolCall.model_validate({
+            "id": self.id,
+            "function": {"name": self.name, "arguments": "".join(self.arguments)},
+        })
+
+
+class StreamAccumulator:
+    """每次请求使用独立实例，避免混用不同响应的工具参数和用量。"""
+
+    def __init__(self, role: MessageRole = "assistant", *, model: str = "") -> None:
         self.role: MessageRole = role
+        self.model = model
         self.content: str = ""
         self.metadata: dict[str, Any] = {}
         self.started: bool = False
         self.tool_calls: list[ToolCall] = []
+        self._fragments: dict[int, _ToolCallBuffer] = {}
+        self._call_indices: list[int] = []
         self.last_usage: dict[str, int] | None = None
         self.final_response: Response | None = None
         self.finish_reason: str | None = None
@@ -61,20 +87,21 @@ class StreamAccumulator:
             metadata=meta if meta else None,
         )
 
-    def _tool_call_events(self, partial: Message, calls: list[ToolCall] | None = None) -> list[ToolCallDoneEvent]:
-        source = self.tool_calls if calls is None else calls
+    def _tool_call_events(self, partial: Message) -> list[ToolCallDoneEvent]:
+        indices = self._call_indices or range(len(self.tool_calls))
         return [ToolCallDoneEvent(index=idx, tool_call=call.model_copy(deep=True),
                                   partial=partial.model_copy(deep=True))
-                for idx, call in enumerate(source) if call.error is None]
+                for idx, call in zip(indices, self.tool_calls, strict=True) if call.error is None]
 
     def feed(self, chunk: Any, *, _emit_tool_events: bool = True) -> list[StreamEvent]:
-        """消化单个底层 StreamChunk / Response 并产出对应的上层高阶事件。"""
+        """接收响应片段或完整响应，返回本次新增的事件。"""
         events: list[StreamEvent] = []
 
         if not self.started:
             self.started = True
             events.append(StreamStartEvent(partial=self._snapshot()))
 
+        self.model = getattr(chunk, "model", None) or self.model
         meta = getattr(chunk, "metadata", None)
         for field, event_type in (("reasoning_content", ThinkingDeltaEvent), ("refusal", RefusalDeltaEvent)):
             delta = meta[field] if isinstance(meta, dict) and field in meta else getattr(chunk, field, None)
@@ -83,19 +110,26 @@ class StreamAccumulator:
                 if delta:
                     events.append(event_type(delta=delta, partial=self._snapshot()))
 
-        # 2. 正文文本增量 (Text Delta)
         content = getattr(chunk, "content", "") or ""
         if content:
             self.content += content
             events.append(TextDeltaEvent(delta=content, partial=self._snapshot()))
 
-        # 3. 缓存工具调用，只有确认工具调用终态时才发出完成事件。
+        for part in getattr(chunk, "tool_call_deltas", None) or []:
+            if part.index not in self._fragments:
+                self._fragments[part.index] = _ToolCallBuffer()
+            self._fragments[part.index].append(part)
+            events.append(ToolCallDeltaEvent(
+                index=part.index, delta=part.arguments or "", partial=self._snapshot(),
+                id=part.id, name=part.name,
+            ))
+
+        # 兼容已有的完整调用和完整响应输入。
         tool_calls = getattr(chunk, "tool_calls", None)
         if tool_calls:
             self.tool_calls = [ToolCall.model_validate(tc) if isinstance(tc, dict) else tc
                                for tc in tool_calls]
 
-        # 4. Usage 统计
         usage = getattr(chunk, "usage", None)
         if isinstance(usage, dict):
             self.last_usage = usage
@@ -105,7 +139,6 @@ class StreamAccumulator:
         if finish_reason is not None:
             self.finish_reason = finish_reason
 
-        # 5. 终态已拼装好的 Response 实体
         resp = getattr(chunk, "response", None)
         if resp is not None and isinstance(resp, Response):
             self.final_response = resp
@@ -114,7 +147,7 @@ class StreamAccumulator:
             self.final_response = chunk
             self.tool_calls = list(chunk.tool_calls or [])
 
-        if _emit_tool_events:
+        if _emit_tool_events and not self._fragments:
             outcome = self.final_response.outcome if self.final_response is not None else self._outcome()
             if self.tool_calls and outcome == TurnOutcome.TOOL_CALLS and not self._tool_events_emitted:
                 self._tool_events_emitted = True
@@ -124,48 +157,50 @@ class StreamAccumulator:
 
     def _outcome(self) -> TurnOutcome:
         return normalize_finish_reason(
-            self.finish_reason, bool(self.tool_calls), has_refusal=bool(self.metadata.get("refusal"))
+            self.finish_reason, bool(self.tool_calls or self._fragments), has_refusal=bool(self.metadata.get("refusal"))
         )
 
+    def finish_response(self) -> Response:
+        """源流正常耗尽后解析参数，显式提供的完整响应优先。"""
+        if self.final_response is None:
+            if self._fragments:
+                outcome = self._outcome()
+                calls = []
+                for index, buffer in sorted(self._fragments.items()):
+                    if outcome != TurnOutcome.TOOL_CALLS and (not buffer.id.strip() or not buffer.name.strip()):
+                        # 截断时可能还没有可配对的调用标识。
+                        continue
+                    calls.append(buffer.build())
+                    self._call_indices.append(index)
+                self.tool_calls = calls
+            self.final_response = Response(
+                model=self.model, content=self.content,
+                reasoning_content=self.metadata.get("reasoning_content"),
+                refusal=self.metadata.get("refusal"),
+                tool_calls=self.tool_calls or None,
+                finish_reason=self.finish_reason, usage=self.last_usage,
+            )
+        elif self.last_usage is not None and self.last_usage != self.final_response.usage:
+            self.final_response = self.final_response.model_copy(update={"usage": self.last_usage})
+        self._fragments.clear()
+        self.tool_calls = list(self.final_response.tool_calls or [])
+        return self.final_response
+
     def finish(self, stop_reason: str | None = None) -> StreamDoneEvent:
-        """完成流式会话，交付最终完型的 Message 与 Usage。"""
-        if not self.started:
-            self.started = True
-
-        if self.final_response is not None and hasattr(
-            self.final_response, "to_message"
-        ):
-            msg = self.final_response.to_message(
-                role=self.role, stop_reason=stop_reason
-            )
-            usage = self.last_usage or getattr(self.final_response, "usage", None)
-            if usage and (msg.metadata or {}).get("usage") != usage:
-                meta = dict(msg.metadata or {})
-                meta["usage"] = usage
-                msg = msg.model_copy(update={"metadata": meta})
-        else:
-            meta = dict(self.metadata) if self.metadata else {}
-            if self.tool_calls:
-                meta["tool_calls"] = [tc.model_dump() for tc in self.tool_calls]
-            if self.finish_reason is not None:
-                meta["finish_reason"] = self.finish_reason
-            effective_stop = stop_reason or self._outcome().value
-            meta["stop_reason"] = effective_stop
-            msg = Message(
-                role=self.role,
-                content=self.content,
-                metadata=meta if meta else None,
-            )
-            usage = self.last_usage
-
-        return StreamDoneEvent(message=msg, usage=usage)
+        """将本轮最终响应转换为完整助手消息。"""
+        self.started = True
+        response = self.finish_response()
+        msg = response.to_message(role=self.role, stop_reason=stop_reason)
+        if not response.model and msg.metadata:
+            msg.metadata.pop("model", None)
+        return StreamDoneEvent(message=msg, usage=response.usage)
 
     def fail(
         self,
         exc: Exception | None = None,
         cancelled: bool = False,
     ) -> StreamErrorEvent:
-        """遇到取消或异常时，构建安全的终态错误 Message（Never-Throw 保证）。"""
+        """将取消或请求异常转换为携带当前消息的错误事件。"""
         stop_reason = "cancelled" if cancelled else "error"
         content = self.content
         if exc is not None:
@@ -193,7 +228,7 @@ class StreamAccumulator:
         source: AsyncIterator[StreamChunk],
         signal: Any | None = None,
     ) -> AsyncIterator[StreamEvent]:
-        """全生命周期异步生成器：将底层 StreamChunk 转换为高阶 StreamEvent。"""
+        """迭代底层响应流，将请求异常和协作式取消统一转为错误事件。"""
         def is_cancelled() -> bool:
             if signal is None:
                 return False
@@ -210,8 +245,7 @@ class StreamAccumulator:
             if signal is None:
                 return await anext(source)
 
-            # A cancellation flag has no notification mechanism, so poll it
-            # while waiting for the provider rather than waiting for a token.
+            # 取消标记可能没有通知机制，等待响应时也要轮询，避免被下一段输出阻塞。
             pending = asyncio.ensure_future(anext(source))
             try:
                 while True:
@@ -251,8 +285,7 @@ class StreamAccumulator:
             check_cancelled()
             done = self.finish()
             if (done.message.metadata or {}).get("stop_reason") == TurnOutcome.TOOL_CALLS.value:
-                calls = (self.final_response.tool_calls or []) if self.final_response is not None else self.tool_calls
-                for event in self._tool_call_events(done.message, calls):
+                for event in self._tool_call_events(done.message):
                     check_cancelled()
                     yield event
             check_cancelled()

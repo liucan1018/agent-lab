@@ -1,4 +1,4 @@
-"""编码助手产品层端到端与单元测试（工具集、审批门禁、装配门面、终端渲染与 CLI 命令）。"""
+"""验证工作区工具、审批策略及命令行交互。"""
 
 from __future__ import annotations
 
@@ -34,43 +34,35 @@ def test_coding_tools_workspace_operations_and_sandbox(tmp_path: Path) -> None:
         tools = {t.name: t for t in create_coding_tools(tmp_path)}
         assert {"ls", "find", "grep", "read_file", "edit_file", "write_file", "bash"} <= set(tools)
 
-        # ls / find 忽略 .git
         ls_res = await tools["ls"].execute({})
         assert ls_res.ok and "src/" in str(ls_res.data) and ".git" not in str(ls_res.data)
 
         find_res = await tools["find"].execute({"pattern": "*.py"})
         assert find_res.ok and "src/app.py" in str(find_res.data)
 
-        # grep 搜索代码
         grep_res = await tools["grep"].execute({"pattern": "def add"})
         assert grep_res.ok and "src/app.py:1:" in str(grep_res.data)
 
-        # read_file 带行号读取
         read_res = await tools["read_file"].execute({"path": "src/app.py"})
         assert read_res.ok and "1 | def add(a, b):" in str(read_res.data)
 
-        # edit_file 精确替换并输出 unified diff
         edit_res = await tools["edit_file"].execute(
             {"path": "src/app.py", "old_text": "return a + b", "new_text": "return a * b"}
         )
         assert edit_res.ok and "+    return a * b" in str(edit_res.data)
         assert "return a * b" in (tmp_path / "src" / "app.py").read_text(encoding="utf-8")
 
-        # write_file 创建新文件
         write_res = await tools["write_file"].execute(
             {"path": "notes/readme.txt", "content": "hello world\n"}
         )
         assert write_res.ok and (tmp_path / "notes" / "readme.txt").read_text(encoding="utf-8") == "hello world\n"
 
-        # 路径穿越防护
         escape_res = await tools["read_file"].execute({"path": "../outside.txt"})
         assert not escape_res.ok and "escapes the workspace" in str(escape_res.error)
 
-        # bash 执行命令
         bash_res = await tools["bash"].execute({"command": f'"{sys.executable}" -c "print(6 * 7)"'})
         assert bash_res.ok and "42" in str(bash_res.data)
 
-        # bash 取消前即拦截
         token = CancellationToken()
         token.cancel()
         cancelled_res = await tools["bash"].execute({"command": "echo hi"}, signal=token)
@@ -85,7 +77,7 @@ def test_dangerous_command_detection_and_approval_policy(tmp_path: Path) -> None
     assert not is_dangerous_command("pytest -q")
 
     async def run() -> None:
-        # safe 模式下无确认回调时拦截危险命令
+        # 需要审批却未提供确认回调时，应拒绝高风险命令。
         llm = FakeLLM([
             Response(
                 content="",
@@ -107,7 +99,6 @@ def test_dangerous_command_detection_and_approval_policy(tmp_path: Path) -> None
         assert tool_ends[0].is_error is True
         assert "blocked" in tool_ends[0].result.lower()
 
-        # ask 模式下通过 confirm_fn 放行写操作
         asked: list[str] = []
         llm2 = FakeLLM([
             Response(
@@ -167,7 +158,6 @@ def test_end_to_end_coding_assistant_with_terminal_renderer_and_slash_commands(t
             llm=llm,
             ecosystem=AgentEcosystem.empty(),
         )
-        # 验证 AGENTS.md 已注入系统提示词
         assert assistant.agent.system_prompt is not None
         assert "Always keep functions small." in assistant.agent.system_prompt
         assert "<tools>" in assistant.agent.system_prompt
@@ -186,7 +176,6 @@ def test_end_to_end_coding_assistant_with_terminal_renderer_and_slash_commands(t
         assert "+x = 2" in output
         assert "Done! Updated hello.py." in output
 
-        # 验证思考过程流式渲染
         think_buf = io.StringIO()
         think_renderer = TerminalRenderer(stream=think_buf, color=False)
         think_renderer.handle_event(
@@ -203,7 +192,6 @@ def test_end_to_end_coding_assistant_with_terminal_renderer_and_slash_commands(t
         )
         assert "[thinking] checking imports\nReady." in think_buf.getvalue()
 
-        # 验证 REPL 斜杠命令
         cmd_buf = io.StringIO()
         assert await handle_slash_command("/tools", assistant, cmd_buf) is False
         assert "read_file" in cmd_buf.getvalue()
@@ -216,7 +204,7 @@ def test_end_to_end_coding_assistant_with_terminal_renderer_and_slash_commands(t
 
 def test_tools_pruning_strict_utf8_crlf_and_bounded_bash(tmp_path: Path) -> None:
     async def run() -> None:
-        # 1. find / grep 剪枝跳过 node_modules 与 .venv
+        # 依赖目录中的匹配项不应进入搜索结果。
         (tmp_path / "src").mkdir()
         (tmp_path / "src" / "main.py").write_text("TOKEN = 'visible'\n", encoding="utf-8")
         (tmp_path / "node_modules" / "pkg").mkdir(parents=True)
@@ -236,7 +224,7 @@ def test_tools_pruning_strict_utf8_crlf_and_bounded_bash(tmp_path: Path) -> None
         assert "src/main.py:1:" in str(grep_res.data)
         assert "ignored" not in str(grep_res.data)
 
-        # 2. edit_file 拒绝非 UTF-8 文件以免静默损坏，同时保留原字节不变
+        # 解码失败时必须保留文件原始字节。
         gbk_bytes = "中文内容\nhello = 1\n".encode("gbk")
         gbk_path = tmp_path / "legacy.txt"
         gbk_path.write_bytes(gbk_bytes)
@@ -247,7 +235,7 @@ def test_tools_pruning_strict_utf8_crlf_and_bounded_bash(tmp_path: Path) -> None
         assert "non-utf-8" in str(bad_edit.error).lower()
         assert gbk_path.read_bytes() == gbk_bytes
 
-        # 3. edit_file 兼容 CRLF 文件并保留原 CRLF 换行符
+        # 替换片段使用 LF 时也要保留原文件的 CRLF。
         crlf_path = tmp_path / "win.py"
         crlf_path.write_bytes(b"a = 1\r\nb = 2\r\nc = 3\r\n")
         ok_edit = await tools["edit_file"].execute(
@@ -256,7 +244,7 @@ def test_tools_pruning_strict_utf8_crlf_and_bounded_bash(tmp_path: Path) -> None
         assert ok_edit.ok
         assert crlf_path.read_bytes() == b"a = 10\r\nb = 20\r\nc = 3\r\n"
 
-        # 4. bash 对超大 stdout 执行有界缓冲截断
+        # 子进程输出超过缓冲上限后仍需排空管道，防止阻塞。
         big_cmd = f'"{sys.executable}" -c "print(\'A\' * 350000)"'
         bash_res = await tools["bash"].execute({"command": big_cmd})
         assert bash_res.ok
@@ -287,7 +275,7 @@ def test_cli_skills_command_and_graceful_cancel(tmp_path: Path) -> None:
         assert "Reviewed cleanly." in buf.getvalue()
         assert '<skill name="review"' in llm.calls[0]["messages"][-1].text_content
 
-        # 模拟任务被 CancelledError 中断时 run_turn 优雅中止而非向外崩溃
+        # 模拟异步任务在单轮执行期间被取消。
         class CancellingAssistant(CodingAssistant):
             async def prompt_stream(self, user_input):
                 raise asyncio.CancelledError

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -128,6 +129,7 @@ class ContextManager:
     ) -> list[Message] | None:
         """仅在摘要成功时替换缓存并生成待写入信息。"""
         summarized = messages[start:cut]
+        started_at = time.monotonic()
         try:
             request = summary_request(summarized, previous_summary, instructions)
             response = await self.llm.achat(messages=request, tools=[])
@@ -135,6 +137,7 @@ class ContextManager:
         except Exception:
             logger.warning("Context summarization failed; keeping previous view", exc_info=True)
             return None
+        duration_ms = max(0, int((time.monotonic() - started_at) * 1000))
         if not summary:
             return None
 
@@ -150,6 +153,7 @@ class ContextManager:
             retained_tail=list(tail),
             summary_usage=response.usage,
             summary_model=response.model,
+            duration_ms=duration_ms,
         )
         self._cache = SummaryCache(summary, cut, tail)
         self._estimator.last_view = size

@@ -16,7 +16,7 @@ from .providers.registry import PROVIDER_REGISTRY
 
 
 class LLM:
-    """统一 LLM 客户端门面：严格接收强类型 Config 配置，多态路由至具体 Provider。"""
+    """根据配置选择模型供应商，对外提供统一的对话和流式接口。"""
 
     def __init__(
         self,
@@ -24,7 +24,7 @@ class LLM:
         *,
         credentials: CredentialManager | None = None,
     ) -> None:
-        """标准工程构造：严格接收 Config 实例，可选注入 CredentialManager。"""
+        """未注入凭据管理器时，调用方必须在配置中显式提供密钥。"""
         if not isinstance(config, Config):  # pyright: ignore[reportUnreachable]
             raise TypeError(
                 f"LLM expects a Config instance, got {type(config).__name__}"
@@ -45,11 +45,9 @@ class LLM:
         self.config = config
 
     def close(self) -> None:
-        """释放底层 Provider 同步连接池资源。"""
         self._provider.close()
 
     async def aclose(self) -> None:
-        """释放底层 Provider 异步连接池资源。"""
         await self._provider.aclose()
 
     def __enter__(self) -> LLM:
@@ -66,12 +64,11 @@ class LLM:
 
     @property
     def supports_retry_override(self) -> bool:
-        """底层 Provider 是否支持按次覆盖传输层 max_retries（供上层重试策略单点接管）。"""
+        """是否支持逐次覆盖传输层重试次数，供上层接管重试。"""
         return bool(getattr(self._provider, "supports_retry_override", False))
 
     @property
     def model(self) -> str:
-        """当前配置的模型名。"""
         if not self.config.model:
             raise ValueError("No model specified. Pass model=... or set Config.model.")
         return self.config.model
@@ -84,7 +81,6 @@ class LLM:
         model: str | None = None,
         **kwargs: Any,
     ) -> Response:
-        """同步对话：完整历史 + 可选工具。"""
         return self._provider.chat(
             messages, model=model or self.model, tools=tools, **kwargs
         )
@@ -97,7 +93,6 @@ class LLM:
         model: str | None = None,
         **kwargs: Any,
     ) -> Iterator[StreamChunk]:
-        """同步流式。"""
         return self._provider.stream(
             messages, model=model or self.model, tools=tools, **kwargs
         )
@@ -110,7 +105,6 @@ class LLM:
         model: str | None = None,
         **kwargs: Any,
     ) -> Response:
-        """异步对话。"""
         return await self._provider.achat(
             messages, model=model or self.model, tools=tools, **kwargs
         )
@@ -123,7 +117,7 @@ class LLM:
         model: str | None = None,
         **kwargs: Any,
     ) -> AsyncIterator[StreamChunk]:
-        """异步流式。调用方直接 `async for chunk in llm.achat_stream(...)` 迭代，不 await。"""
+        """直接用 async for 迭代返回的异步流，无需先调用 await。"""
         inner = self._provider.achat_stream(
             messages, model=model or self.model, tools=tools, **kwargs
         )
@@ -142,7 +136,7 @@ class LLM:
         signal: Any | None = None,
         **kwargs: Any,
     ) -> AsyncIterator[StreamEvent]:
-        """异步高阶流式事件流：直接产出 StreamStartEvent/TextDeltaEvent/StreamDoneEvent/StreamErrorEvent。"""
+        """依次返回流式事件，以完成或错误事件结束。"""
         inner = self._provider.astream_events(
             messages, model=model or self.model, tools=tools, signal=signal, **kwargs
         )

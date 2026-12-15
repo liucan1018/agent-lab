@@ -1,4 +1,4 @@
-"""编码助手产品层装配门面：组合 LLM、SessionStore、AgentEcosystem、代码工具与审批 Hook。"""
+"""组装编码助手的模型客户端、会话、工作区工具和审批钩子。"""
 
 from __future__ import annotations
 
@@ -82,7 +82,7 @@ def build_llm_from_config(
 
 
 class CodingAssistant:
-    """面向终端或上层应用的编码助手产品门面。"""
+    """为终端和 Web 服务提供会话管理与对话接口。"""
 
     def __init__(
         self,
@@ -125,26 +125,58 @@ class CodingAssistant:
         session: Session,
         *,
         confirm_fn: ConfirmFn | None = None,
+        work_mode: str | None = None,
+        extra_instructions: str | None = None,
+        extra_hooks: Sequence[tuple[type, Callable[..., Any]]] = (),
     ) -> Agent:
-        """基于当前产品配置为指定 Session 构建独立的 Agent 运行时实例。"""
+        """按当前工作模式为指定会话创建代理，服务端只读配置始终生效。"""
+        from core.hooks import HookResult
+
         effective_confirm_fn = self._confirm_fn if confirm_fn is None else confirm_fn
-        tools = create_coding_tools(self.workspace, enable_shell=self.config.enable_shell)
-        if self.config.read_only:
-            tools = [t for t in tools if t.name in {"ls", "find", "grep", "read_file"}]
+        read_only_tools = frozenset({"ls", "find", "grep", "read_file"})
+        effective_read_only = bool(self.config.read_only or work_mode in ("ask", "plan"))
+
+        tools = create_coding_tools(self.workspace, enable_shell=self.config.enable_shell and not effective_read_only)
+        if effective_read_only:
+            tools = [t for t in tools if t.name in read_only_tools]
         else:
             tools.extend(self._extra_tools)
+
+        combined_instructions_parts = [
+            part.strip()
+            for part in (self.config.extra_instructions, extra_instructions)
+            if part and part.strip()
+        ]
+        combined_instructions = "\n\n".join(combined_instructions_parts) if combined_instructions_parts else None
+
         system_prompt = build_coding_system_prompt(
             self.workspace,
             tools,
-            extra_instructions=self.config.extra_instructions,
+            extra_instructions=combined_instructions,
         )
         hooks: list[tuple[type, Callable[..., Any]]] = []
+        if effective_read_only:
+            mode_label = work_mode or "read-only"
+
+            def _read_only_guard(hook: ToolCallHook) -> HookResult | None:
+                # 计划本身只负责调度，子任务仍会逐个经过此处的只读检查。
+                if hook.tool_name != "execute_plan" and hook.tool_name not in read_only_tools:
+                    return HookResult(
+                        block=True,
+                        reason=f"Tool '{hook.tool_name}' is disabled in read-only mode ({mode_label}).",
+                    )
+                return None
+
+            hooks.append((ToolCallHook, _read_only_guard))
         if self.config.approval != "auto":
             hooks.append(
                 (ToolCallHook, make_approval_hook(self.config.approval, effective_confirm_fn))
             )
+        hooks.extend(extra_hooks)
+
         ecosystem = self._ecosystem
-        if self.config.read_only:
+        if effective_read_only:
+            # 禁用自动发现，避免额外的内置工具绕过只读工具清单。
             ecosystem = AgentEcosystem.empty()
         elif ecosystem is None:
             ecosystem = AgentEcosystem.from_workspace(self.workspace)
@@ -156,7 +188,7 @@ class CodingAssistant:
                 system_prompt=system_prompt,
                 context_budget=self.config.context_budget,
                 model=self.config.model,
-                extension_dirs=None if self.config.read_only else self.config.extension_dirs or None,
+                extension_dirs=None if effective_read_only else self.config.extension_dirs or None,
                 hooks=hooks,
                 max_turns=self.config.max_turns,
                 ecosystem=ecosystem,
@@ -172,7 +204,7 @@ class CodingAssistant:
         self.agent = self.create_agent_for_session(self.session)
 
     def update_config(self, **updates: Any) -> CodingAssistantConfig:
-        """原子更新产品配置并重建当前会话的 Agent 实例。"""
+        """更新配置后重建当前会话的代理，使后续请求使用新配置。"""
         if updates:
             self.config = replace(self.config, **updates)
             self.agent = self.create_agent_for_session(self.session)
@@ -188,32 +220,25 @@ class CodingAssistant:
         return DEFAULT_MODELS.get(self.config.provider, "unknown")
 
     async def initialize(self) -> None:
-        """提前加载扩展。"""
         await self.agent.initialize()
 
     async def prompt_stream(self, user_input: MessageContent) -> AsyncIterator[Event]:
-        """发送用户请求并实时流式产出 Agent 事件。"""
         async for event in self.agent.prompt_stream(user_input):
             yield event
 
     async def run(self, user_input: MessageContent) -> str | None:
-        """执行完整轮次并返回最终文本回答。"""
         return await self.agent.run(user_input)
 
     def abort(self) -> None:
-        """中止当前运行中的轮次。"""
         self.agent.abort()
 
     def reset(self) -> None:
-        """清空当前会话消息历史。"""
         self.agent.reset()
 
     async def compact(self, instructions: str | None = None) -> None:
-        """手动压缩当前会话上下文。"""
         await self.agent.compact(instructions=instructions)
 
     def list_sessions(self) -> list[SessionMeta]:
-        """列出当前工作区的所有历史会话。"""
         return self.session_store.list()
 
     def new_session(self) -> Session:
@@ -229,11 +254,10 @@ class CodingAssistant:
         return self.session
 
     def list_tools(self) -> list[Tool]:
-        """列出当前已激活的全部工具。"""
         return self.agent.registry.list()
 
     async def aclose(self) -> None:
-        """释放扩展、后台作业及由产品层创建的底层 LLM 连接资源。"""
+        """关闭扩展和后台作业，仅释放由本实例创建的模型客户端。"""
         await self.agent.aclose()
         if self._owns_llm:
             aclose = getattr(self.llm, "aclose", None)

@@ -68,12 +68,12 @@ class CredentialManager:
             self._keys[_provider_name(provider)] = _secret(api_key)
 
     def remove(self, provider: str) -> bool:
-        """移除运行时密钥；不会修改环境变量。"""
+        """移除当前管理器中的运行时密钥，保留环境变量。"""
         with self._lock:
             return self._keys.pop(_provider_name(provider), None) is not None
 
     def clear(self) -> None:
-        """移除所有运行时密钥；不会修改环境变量。"""
+        """清空运行时密钥，保留环境变量。"""
         with self._lock:
             self._keys.clear()
 
@@ -99,7 +99,7 @@ class CredentialManager:
 
     def require(self, provider: str, *, api_key: str | SecretStr | None = None,
                 base_url: str | None = None) -> SecretStr:
-        """解析密钥；缺失时抛出不含密钥值的异常。"""
+        """解析密钥，缺失时抛出不含密钥值的异常。"""
         name = _provider_name(provider)
         secret = self.resolve(name, api_key=api_key, base_url=base_url)
         if secret is None:

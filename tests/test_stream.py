@@ -2,13 +2,26 @@ import asyncio
 import unittest
 from types import SimpleNamespace
 
-from llm.events import StreamDoneEvent, StreamErrorEvent, StreamStartEvent, ToolCallDoneEvent
-from llm.models import Response, StreamChunk, ToolCall
+from llm.events import StreamDoneEvent, StreamErrorEvent, StreamStartEvent, ToolCallDeltaEvent, ToolCallDoneEvent
+from llm.models import Response, StreamChunk, ToolCall, ToolCallDelta
 from llm.provider import Provider
 from llm.stream import StreamAccumulator
 
 
 class StreamFinishTests(unittest.TestCase):
+    def test_empty_stream_uses_requested_model_and_unknown_outcome(self):
+        acc = StreamAccumulator(model="requested")
+        self.assertEqual(acc.finish_response(), Response(content="", model="requested"))
+        self.assertEqual(acc.finish().message.metadata["stop_reason"], "unknown")
+
+    def test_explicit_response_overrides_partial_tool_deltas(self):
+        acc = StreamAccumulator()
+        acc.feed(StreamChunk(content="", tool_call_deltas=[ToolCallDelta(index=2, arguments="{")]))
+        final = Response(model="m", content="answer", finish_reason="stop")
+        acc.feed(StreamChunk(content="", response=final))
+        self.assertEqual(acc.finish_response(), final)
+        self.assertEqual(acc.finish().message, final.to_message())
+
     def test_finish_reason_is_preserved_without_final_response(self):
         for reason, expected in [("length", "length"), ("content_filter", "content_filter"),
                                  ("stop", "completed"), (None, "unknown")]:
@@ -38,6 +51,86 @@ class StreamFinishTests(unittest.TestCase):
 
 
 class StreamLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_interleaved_fragments_preserve_indices_and_wait_for_usage(self):
+        async def source():
+            yield StreamChunk(content="", model="actual", tool_call_deltas=[
+                ToolCallDelta(index=4, id="call4", name="g", arguments='{"x":'),
+                ToolCallDelta(index=1, id="call", name="look"),
+            ])
+            yield StreamChunk(content="", tool_call_deltas=[
+                ToolCallDelta(index=1, id="1", name="up", arguments="{}"),
+                ToolCallDelta(index=4, id="call4", name="g", arguments="2}"),
+            ], finish_reason="stop")
+            yield StreamChunk(content="", usage={"total_tokens": 7})
+
+        acc = StreamAccumulator(model="requested")
+        events = [ev async for ev in acc.stream(source())]
+        deltas = [ev for ev in events if isinstance(ev, ToolCallDeltaEvent)]
+        self.assertEqual([(ev.index, ev.delta) for ev in deltas], [(4, '{"x":'), (1, ""), (1, "{}"), (4, "2}")])
+        self.assertEqual((deltas[1].id, deltas[1].name), ("call", "look"))
+        self.assertTrue(all("tool_calls" not in (ev.partial.metadata or {}) for ev in deltas))
+        done = [ev for ev in events if isinstance(ev, ToolCallDoneEvent)]
+        self.assertEqual([ev.index for ev in done], [1, 4])
+        self.assertEqual([ev.tool_call for ev in done], [
+            ToolCall(id="call1", name="lookup"), ToolCall(id="call4", name="g", args={"x": 2})
+        ])
+        self.assertEqual(done[0].partial.metadata["usage"], {"total_tokens": 7})
+        self.assertEqual(events[-1].message.metadata["stop_reason"], "tool_calls")
+        self.assertEqual(acc.final_response.model, "actual")
+
+    async def test_fragments_never_dispatch_on_non_tool_outcome_or_failed_stream(self):
+        for reason in (None, "length", "content_filter", "aborted", "error", "refusal", "disconnect", "cancel"):
+            with self.subTest(reason=reason):
+                signal = SimpleNamespace(cancelled=False)
+
+                async def source():
+                    yield StreamChunk(content="", tool_call_deltas=[
+                        ToolCallDelta(index=0, id="a", name="f", arguments="{}")
+                    ])
+                    if reason in ("refusal", "disconnect", "cancel"):
+                        yield StreamChunk(content="", finish_reason="tool_calls")
+                        if reason == "disconnect":
+                            raise RuntimeError("disconnected")
+                        if reason == "cancel":
+                            signal.cancelled = True
+                            return
+                        yield StreamChunk(content="", metadata={"refusal": "declined"})
+                    else:
+                        yield StreamChunk(content="", finish_reason=reason)
+
+                events = [ev async for ev in StreamAccumulator().stream(source(), signal)]
+                self.assertIsInstance(events[1], ToolCallDeltaEvent)
+                self.assertFalse(any(isinstance(ev, ToolCallDoneEvent) for ev in events))
+                if reason in ("disconnect", "cancel"):
+                    self.assertIsInstance(events[-1], StreamErrorEvent)
+                    self.assertEqual(events[-1].stop_reason, "cancelled" if reason == "cancel" else "error")
+                else:
+                    self.assertIsInstance(events[-1], StreamDoneEvent)
+                    self.assertNotEqual(events[-1].message.metadata["stop_reason"], "tool_calls")
+
+    async def test_invalid_fragment_json_preserves_raw_arguments_for_history(self):
+        async def source():
+            yield StreamChunk(content="", finish_reason="tool_calls", tool_call_deltas=[
+                ToolCallDelta(index=0, id="a", name="f", arguments="[1]"),
+                ToolCallDelta(index=1, id="b", name="g", arguments="{}"),
+            ])
+
+        events = [ev async for ev in StreamAccumulator().stream(source())]
+        self.assertEqual([ev.index for ev in events if isinstance(ev, ToolCallDoneEvent)], [1])
+        invalid = events[-1].message.metadata["tool_calls"][0]
+        self.assertEqual(invalid["raw_arguments"], "[1]")
+        self.assertIsNotNone(invalid["error"])
+
+    async def test_missing_identifier_on_success_becomes_error_event(self):
+        async def source():
+            yield StreamChunk(content="", finish_reason="tool_calls", tool_call_deltas=[
+                ToolCallDelta(index=0, name="f", arguments="{}"),
+            ])
+
+        events = [ev async for ev in StreamAccumulator().stream(source())]
+        self.assertIsInstance(events[-1], StreamErrorEvent)
+        self.assertFalse(any(isinstance(ev, ToolCallDoneEvent) for ev in events))
+
     async def test_cancel_at_eof_or_between_tool_events_stops_dispatch(self):
         for when, expected in (("eof", []), ("after_first", ["a"]), ("after_last", ["a", "b"])):
             with self.subTest(when=when):

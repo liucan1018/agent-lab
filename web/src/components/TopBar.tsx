@@ -1,6 +1,10 @@
 ﻿import {
+  Activity,
+  Download,
   Ellipsis,
+  FileDiff,
   FolderClosed,
+  FolderTree,
   Moon,
   PanelLeftOpen,
   Shrink,
@@ -15,13 +19,24 @@ import type { AgentStore } from "../store/useAgentStore";
 interface TopBarProps {
   store: AgentStore;
   sidebarOpen: boolean;
+  rightPanel: "" | "files" | "changes" | "tasks";
+  onToggleRightPanel: (panel: "files" | "changes" | "tasks") => void;
   onOpen: () => void;
   onNavigate: (id: string) => void;
   theme: "light" | "dark";
   onToggleTheme: () => void;
 }
 
-export function TopBar({ store, sidebarOpen, onOpen, onNavigate, theme, onToggleTheme }: TopBarProps) {
+export function TopBar({
+  store,
+  sidebarOpen,
+  rightPanel,
+  onToggleRightPanel,
+  onOpen,
+  onNavigate,
+  theme,
+  onToggleTheme,
+}: TopBarProps) {
   const [more, setMore] = useState(false);
   const actions = useRef<HTMLDivElement>(null);
   const { health, isStreaming, connectionError } = store;
@@ -76,6 +91,44 @@ export function TopBar({ store, sidebarOpen, onOpen, onNavigate, theme, onToggle
           <span>{status}</span>
         </span>
         <button
+          type="button"
+          className={"btn btn-ghost top-toggle" + (rightPanel === "files" ? " active" : "")}
+          aria-pressed={rightPanel === "files"}
+          title="工作区文件浏览器"
+          onClick={() => onToggleRightPanel("files")}
+        >
+          <FolderTree />
+          <span>文件</span>
+        </button>
+        <button
+          type="button"
+          className={"btn btn-ghost top-toggle" + (rightPanel === "changes" ? " active" : "")}
+          aria-pressed={rightPanel === "changes"}
+          title="任务变更与安全撤销"
+          onClick={() => onToggleRightPanel("changes")}
+        >
+          <FileDiff />
+          <span>变更</span>
+          {store.tasks[0]?.summary.written_files ? (
+            <small className="top-badge">{store.tasks[0].summary.written_files}</small>
+          ) : null}
+        </button>
+        <button
+          type="button"
+          className={"btn btn-ghost top-toggle" + (rightPanel === "tasks" ? " active" : "")}
+          aria-pressed={rightPanel === "tasks"}
+          title="任务进度、队列、用量与上下文"
+          onClick={() => onToggleRightPanel("tasks")}
+        >
+          <Activity />
+          <span>任务</span>
+          {store.queue?.items.length ? (
+            <small className="top-badge">{store.queue.items.length}</small>
+          ) : store.isStreaming ? (
+            <i className="busy" aria-label="运行中" />
+          ) : null}
+        </button>
+        <button
           className="icon-btn"
           onClick={onToggleTheme}
           title={theme === "dark" ? "切换浅色主题" : "切换深色主题"}
@@ -101,6 +154,13 @@ export function TopBar({ store, sidebarOpen, onOpen, onNavigate, theme, onToggle
               >
                 <Shrink />
                 压缩上下文
+              </button>
+              <button
+                disabled={!health?.session_id || !store.messages.length}
+                onClick={() => onNavigate("export")}
+              >
+                <Download />
+                导出 Markdown
               </button>
               <button onClick={() => onNavigate("keys")}>
                 <Keyboard />

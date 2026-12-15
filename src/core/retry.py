@@ -1,8 +1,4 @@
-"""LLM 自动重试策略与瞬时异常智能分类器（严格对齐 Pi / Tau 架构设计）。
-
-提供指数退避（Exponential Backoff with Jitter）、瞬时抖动（429 / 5xx / 传输层断流）识别，
-以及对致命凭证/权限错误（401 / 403 / 400）的即时熔断保护（Fail-Fast）。
-"""
+"""识别模型请求中的临时错误，按服务端建议或带随机抖动的指数退避策略重试。"""
 
 from __future__ import annotations
 
@@ -11,7 +7,6 @@ import random
 import re
 from typing import Any
 
-# 瞬时可恢复模式正则（对齐 Pi 原厂 RETRYABLE_PROVIDER_ERROR_PATTERN）
 _RETRYABLE_REGEX = re.compile(
     r"overloaded|currently experiencing high demand|rate.?limit|too many requests|"
     r"\b(?:429|500|502|503|504|520|524)\b|service.?unavailable|server.?error|internal.?error|"
@@ -21,7 +16,6 @@ _RETRYABLE_REGEX = re.compile(
     re.IGNORECASE,
 )
 
-# 致命不可重试模式正则（对齐 Pi 原厂 NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN）
 _NON_RETRYABLE_REGEX = re.compile(
     r"gousagelimiterror|freeusagelimiterror|monthly usage limit reached|"
     r"available balance|insufficient_quota|out of budget|quota exceeded|billing|"
@@ -33,7 +27,7 @@ _NON_RETRYABLE_REGEX = re.compile(
 
 @dataclass(slots=True)
 class AutoRetryPolicy:
-    """Agent Loop 专职 LLM 请求自动重试配置。"""
+    """配置模型请求的重试次数和等待时间。"""
 
     max_retries: int = 3
     base_delay_ms: float = 2000.0
@@ -41,22 +35,20 @@ class AutoRetryPolicy:
     jitter: float = 0.2
 
     def is_retryable(self, exc: Exception) -> bool:
-        """判定异常是否属于可安全重试的瞬时抖动。"""
         return is_retryable_error(exc)
 
     def compute_delay_ms(self, attempt: int, retry_after: float | None = None) -> float:
-        """计算指定重试轮次的延迟毫秒数（支持服务端 Retry-After 头及带抖动的指数退避）。"""
+        """返回等待毫秒数。优先使用服务端建议的秒数，等待时间不超过配置上限。"""
         if retry_after is not None and retry_after > 0:
             try:
                 return float(min(retry_after * 1000.0, self.max_delay_ms))
             except Exception:
                 return 0.0
 
-        # 指数退避: base * 2^(attempt - 1)
         factor = 2 ** max(0, attempt - 1)
         nominal_delay = self.base_delay_ms * factor
 
-        # 增加抖动 (Jitter: +- self.jitter)
+        # 错开并发请求的重试时间，避免同时再次触发限流。
         if self.jitter > 0:
             jitter_delta = nominal_delay * self.jitter
             delay = nominal_delay + random.uniform(-jitter_delta, jitter_delta)
@@ -75,14 +67,13 @@ class AutoRetryPolicy:
 
 
 def is_retryable_error(exc: Exception) -> bool:
-    """全局无状态瞬时异常判定函数。"""
+    """结合错误内容、HTTP 状态码和异常类型判断是否重试。"""
     err_str = str(exc)
 
-    # 1. 优先排除非瞬时致命配额、计费或认证权限错误
+    # 额度耗尽也可能返回 429，应先排除无法通过等待恢复的错误。
     if _NON_RETRYABLE_REGEX.search(err_str):
         return False
 
-    # 2. 检查 HTTP Status Code
     raw_status = getattr(exc, "status_code", None)
     if isinstance(raw_status, int):
         status_code: int | None = raw_status
@@ -99,7 +90,6 @@ def is_retryable_error(exc: Exception) -> bool:
         if status_code >= 500:
             return True
 
-    # 3. 检查传输层与网络断流异常类型
     exc_type_name = type(exc).__name__
     if any(
         k in exc_type_name
@@ -118,12 +108,11 @@ def is_retryable_error(exc: Exception) -> bool:
     ):
         return True
 
-    # 4. 正则匹配错误文本
     return bool(_RETRYABLE_REGEX.search(err_str))
 
 
 def extract_retry_after(exc: Exception) -> float | None:
-    """尝试从异常携带的响应头中提取 Retry-After（支持秒或毫秒）。"""
+    """将响应头中的重试间隔统一换算为秒，优先读取 retry-after-ms。"""
     response: Any = getattr(exc, "response", None)
     if response is None:
         return None
@@ -132,7 +121,6 @@ def extract_retry_after(exc: Exception) -> float | None:
     if not headers or not hasattr(headers, "get"):
         return None
 
-    # 检查标准 retry-after-ms 或 retry-after
     val_ms = headers.get("retry-after-ms")
     if val_ms:
         try:

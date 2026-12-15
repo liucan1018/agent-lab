@@ -1,9 +1,4 @@
-"""Agent 生态子系统装配器：统一管理插件、技能、子代理、长期记忆与任务看板的发现与接入。
-
-将工作区探测和内置工具装配从 `Agent` 运行时核心中解耦出来：
-- `AgentEcosystem.from_workspace(...)`：按工作区规则自动探测并装配；
-- `AgentEcosystem.empty()`：零生态最小配置（供子代理、单元测试或自定义产品层使用）。
-"""
+"""从工作区加载插件、技能、子代理、长期记忆和任务看板，供代理按需启用。"""
 
 from __future__ import annotations
 
@@ -28,7 +23,7 @@ if TYPE_CHECKING:
 
 @dataclass
 class AgentEcosystem:
-    """聚合 Agent 可选生态能力（插件、技能、子代理、记忆、任务看板）。"""
+    """集中管理可选组件及其提供的系统提示、工具和钩子。"""
 
     plugin_manager: PluginManager = field(default_factory=lambda: PluginManager([]))
     skill_manager: SkillManager = field(default_factory=lambda: SkillManager([]))
@@ -38,7 +33,7 @@ class AgentEcosystem:
 
     @classmethod
     def empty(cls) -> AgentEcosystem:
-        """零生态最小配置：不探测任何目录，不注册内置生态工具。"""
+        """跳过目录扫描和内置工具注册，供子代理或自定义运行环境使用。"""
         return cls()
 
     @classmethod
@@ -52,7 +47,7 @@ class AgentEcosystem:
         memory_dir: str | Path | None | Literal[False] = None,
         task_store: TaskStore | Path | str | None | Literal[False] = None,
     ) -> AgentEcosystem:
-        """按统一工作区根路径装配所有生态子系统。"""
+        """以同一工作区为根目录加载已启用的组件。"""
         ws = Path(workspace)
         effective_plugin_dirs = [ws / ".agents" / "plugins"] if plugin_dirs is None else plugin_dirs
         effective_skill_dirs = [ws / ".agents" / "skills"] if skill_dirs is None else skill_dirs
@@ -105,7 +100,7 @@ class AgentEcosystem:
         return None
 
     def system_prompt_sections(self) -> list[str]:
-        """收集生态能力注入 system prompt 的片段（技能清单、子代理清单、长期记忆快照）。"""
+        """收集技能、子代理清单及记忆快照，供构建系统提示。"""
         mem_prompt = (
             self.memory_store.format_all_for_system_prompt()
             if self.memory_store
@@ -122,7 +117,7 @@ class AgentEcosystem:
         ]
 
     def attach_to(self, agent: Agent) -> None:
-        """向目标 Agent 注册生态内置工具与生命周期守卫。"""
+        """向代理注册内置工具和配套钩子。"""
         if self.subagent_manager:
             if agent.registry.get("task") is not None:
                 raise ValueError(
@@ -151,7 +146,7 @@ class AgentEcosystem:
             )
 
     def reload_snapshots(self) -> None:
-        """在 Agent.reset() 时刷新有状态的持久化快照。"""
+        """重置代理时重新读取持久化快照。"""
         if self.memory_store:
             self.memory_store.load_from_disk()
 

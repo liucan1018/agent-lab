@@ -1,2 +1,2 @@
-from .models import Message, Response, StreamChunk, MessageContent
+from .models import Message, Response, StreamChunk, MessageContent, ToolCallDelta
 from .config import Config

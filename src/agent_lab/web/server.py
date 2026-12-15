@@ -1,4 +1,4 @@
-"""FastAPI + Uvicorn Web 服务入口：提供 REST API、SSE 事件流与前端静态产物托管。"""
+"""通过 FastAPI 提供 REST 接口、SSE 事件流和前端静态文件。"""
 
 import argparse
 import os
@@ -13,22 +13,36 @@ from core.loop import DEFAULT_MAX_TURNS
 from llm.providers.registry import PROVIDER_REGISTRY
 
 from ..app import CodingAssistantConfig
+from .checkpoints import CheckpointStorageError
 from .models import ModelForm
+from .plans import PlanValidationError
 from .projects import Pin, ProjectPath, Projects
 from .schemas import (
     ApprovalDecisionRequest,
     ChatRequest,
+    CheckpointCleanupRequest,
     CompactRequest,
     ConfigUpdateRequest,
     HealthResponse,
     PendingApprovalInfo,
+    PlanConfirmRequest,
+    QueueEnqueueRequest,
+    QueueReorderRequest,
+    SessionExportRequest,
+    SessionForkRequest,
     SessionMessagesResponse,
     SessionRenameRequest,
+    SessionRewindRequest,
     SessionSummary,
+    SteerRequest,
+    TaskKeepRequest,
+    TaskRevertPreflightRequest,
+    TaskRevertRequest,
     ToolInfo,
     format_sse,
 )
-from .service import RunInProgressError, WebAgentService
+from .service import RunInProgressError, SessionBranchError, WebAgentService, _UNSET
+from .workspace_files import WorkspaceFileError, list_directory, preview_file, search_files
 
 
 def _default_static_dir() -> Path | None:
@@ -78,7 +92,7 @@ def create_app(
 
     app = FastAPI(
         title="Agent Lab Web API",
-        version="0.2.0",
+        version="0.4.0",
         lifespan=lifespan,
     )
     app.state.service = svc
@@ -107,7 +121,7 @@ def create_app(
                         content={"detail": "Unauthorized: invalid or missing API token."},
                     )
             elif request.method not in ("GET", "HEAD"):
-                # 无 Token 模式下拦截跨站简单请求（CSRF），仅允许同源或显式配置的 CORS 来源
+                # 未启用令牌认证时，仍需校验请求来源以防跨站请求伪造。
                 sec_fetch_site = request.headers.get("sec-fetch-site", "").lower()
                 origin = request.headers.get("origin", "").strip()
                 if sec_fetch_site == "cross-site" and origin not in allowed_origins:
@@ -229,6 +243,16 @@ def create_app(
     async def get_current_messages(svc: WebAgentService = scoped_service) -> SessionMessagesResponse:
         return svc.get_current_messages()
 
+    @app.get("/api/sessions/search")
+    async def search_sessions(
+        q: str = "",
+        scope: str = "active",
+        limit: int = 50,
+        svc: WebAgentService = scoped_service,
+    ) -> dict[str, Any]:
+        normalized_scope = scope if scope in ("active", "archived", "all") else "active"
+        return svc.search_sessions(q, scope=normalized_scope, limit=limit)  # type: ignore[arg-type]
+
     @app.get("/api/sessions/{session_id}/messages", response_model=SessionMessagesResponse)
     async def get_session_messages(session_id: str, svc: WebAgentService = scoped_service) -> SessionMessagesResponse:
         try:
@@ -240,6 +264,7 @@ def create_app(
     async def subscribe_session_events(
         session_id: str,
         after_seq: int = 0,
+        task_id: str | None = None,
         last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
         svc: WebAgentService = scoped_service,
     ) -> StreamingResponse:
@@ -256,7 +281,11 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
         async def _event_stream() -> AsyncIterator[str]:
-            async for payload in svc.subscribe_session(session_id, after_seq=effective_after):
+            async for payload in svc.subscribe_session(
+                session_id,
+                after_seq=effective_after,
+                expected_task_id=task_id,
+            ):
                 yield format_sse(payload)
 
         return StreamingResponse(
@@ -284,9 +313,153 @@ def create_app(
     ) -> SessionSummary:
         try:
             require_storage(svc)
-            return await svc.rename_session(session_id, body.name)
+            name_arg: Any = body.name if "name" in body.model_fields_set else _UNSET
+            return await svc.update_session(
+                session_id,
+                name=name_arg,
+                pinned=body.pinned,
+                archived=body.archived,
+            )
         except RunInProgressError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    # 会话进度、任务队列、导出和分支管理
+
+    @app.get("/api/sessions/{session_id}/telemetry")
+    async def get_session_telemetry(session_id: str, svc: WebAgentService = scoped_service) -> dict[str, Any]:
+        try:
+            return svc.get_session_telemetry(session_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/sessions/{session_id}/steer")
+    async def steer_session(
+        session_id: str, body: SteerRequest, svc: WebAgentService = scoped_service
+    ) -> dict[str, Any]:
+        try:
+            require_storage(svc)
+            return svc.steer_session(
+                session_id,
+                body.message,
+                client_request_id=body.client_request_id,
+            )
+        except RunInProgressError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/sessions/{session_id}/queue")
+    async def get_session_queue(session_id: str, svc: WebAgentService = scoped_service) -> dict[str, Any]:
+        try:
+            return svc.get_queue(session_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/sessions/{session_id}/queue")
+    async def enqueue_session_task(
+        session_id: str, body: QueueEnqueueRequest, svc: WebAgentService = scoped_service
+    ) -> dict[str, Any]:
+        require_model(svc)
+        try:
+            return await svc.enqueue_task(
+                session_id,
+                body.message,
+                mode=body.mode,
+                context_refs=[ref.model_dump() for ref in body.context_refs],
+                client_request_id=body.client_request_id,
+            )
+        except RunInProgressError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.patch("/api/sessions/{session_id}/queue/reorder")
+    async def reorder_session_queue(
+        session_id: str, body: QueueReorderRequest, svc: WebAgentService = scoped_service
+    ) -> dict[str, Any]:
+        try:
+            return svc.reorder_queue(session_id, body.queue_ids)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.delete("/api/sessions/{session_id}/queue/{queue_id}")
+    async def cancel_session_queue_item(
+        session_id: str, queue_id: str, svc: WebAgentService = scoped_service
+    ) -> dict[str, Any]:
+        try:
+            return svc.cancel_queued_task(session_id, queue_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/sessions/{session_id}/queue/resume")
+    async def resume_session_queue(session_id: str, svc: WebAgentService = scoped_service) -> dict[str, Any]:
+        require_model(svc)
+        try:
+            return await svc.resume_queue(session_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/sessions/{session_id}/queue/clear")
+    async def clear_session_queue(session_id: str, svc: WebAgentService = scoped_service) -> dict[str, Any]:
+        try:
+            return svc.clear_queue_items(session_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/sessions/{session_id}/export")
+    async def export_session(
+        session_id: str, body: SessionExportRequest | None = None, svc: WebAgentService = scoped_service
+    ) -> dict[str, Any]:
+        req = body or SessionExportRequest()
+        try:
+            return svc.export_session(
+                session_id,
+                include_reasoning=req.include_reasoning,
+                include_tool_outputs=req.include_tool_outputs,
+                include_attachments=req.include_attachments,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/sessions/{session_id}/fork")
+    async def fork_session(
+        session_id: str, body: SessionForkRequest, svc: WebAgentService = scoped_service
+    ) -> dict[str, Any]:
+        try:
+            require_storage(svc)
+            return await svc.fork_session(session_id, body.entry_id, name=body.name)
+        except (RunInProgressError, SessionBranchError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/sessions/{session_id}/rewind/preview")
+    async def preview_rewind_session(
+        session_id: str, body: SessionRewindRequest, svc: WebAgentService = scoped_service
+    ) -> dict[str, Any]:
+        try:
+            return svc.preview_rewind_session(session_id, body.entry_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/sessions/{session_id}/rewind", response_model=SessionMessagesResponse)
+    async def rewind_session(
+        session_id: str, body: SessionRewindRequest, svc: WebAgentService = scoped_service
+    ) -> SessionMessagesResponse:
+        try:
+            require_storage(svc)
+            return await svc.rewind_session(session_id, body.entry_id)
+        except (RunInProgressError, SessionBranchError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/sessions/{session_id}/branches")
+    async def list_session_branches(session_id: str, svc: WebAgentService = scoped_service) -> list[dict[str, Any]]:
+        try:
+            return svc.list_session_branches(session_id)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -317,14 +490,33 @@ def create_app(
     async def stream_chat(body: ChatRequest, svc: WebAgentService = scoped_service) -> StreamingResponse:
         require_model(svc, body.model_version)
         try:
-            rt = await svc.start_chat(body.message, session_id=body.session_id, draft=body.draft)
+            rt = await svc.start_chat(
+                body.message,
+                session_id=body.session_id,
+                draft=body.draft,
+                mode=body.mode,
+                plan_id=body.plan_id,
+                plan_version=body.plan_version,
+                acknowledge_plan_changes=body.acknowledge_plan_changes,
+                client_request_id=body.client_request_id,
+                context_refs=[ref.model_dump() for ref in body.context_refs],
+            )
         except RunInProgressError as exc:
             raise HTTPException(409, str(exc)) from exc
+        except PlanValidationError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except WorkspaceFileError as exc:
+            raise HTTPException(exc.status_code, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(404, "未找到当前项目的会话") from exc
 
+        start_seq = rt.stream.run_start_seq
+        started_task_id = rt.active_task_id
+
         async def _event_stream() -> AsyncIterator[str]:
-            async for payload in svc.subscribe_session(rt.session_id):
+            async for payload in svc.subscribe_session(
+                rt.session_id, after_seq=start_seq, expected_task_id=started_task_id
+            ):
                 yield format_sse(payload)
 
         return StreamingResponse(
@@ -356,7 +548,7 @@ def create_app(
     @app.post("/api/chat/compact")
     async def compact_chat(
         body: CompactRequest | None = None, session_id: str | None = None, svc: WebAgentService = scoped_service
-    ) -> dict[str, str]:
+    ) -> dict[str, Any]:
         try:
             require_model(svc)
             return await svc.compact_session(
@@ -378,10 +570,162 @@ def create_app(
     async def submit_approval(
         approval_id: str, body: ApprovalDecisionRequest, svc: WebAgentService = scoped_service
     ) -> dict[str, Any]:
-        ok = svc.resolve_approval(approval_id, body.approved)
-        if not ok:
+        result = svc.resolve_approval_detailed(approval_id, body.approved, reason=body.reason)
+        status = result["status"]
+        if status == "not_found":
             raise HTTPException(status_code=404, detail=f"Pending approval not found: {approval_id}")
-        return {"status": "ok", "approval_id": approval_id, "approved": body.approved}
+        if status == "already_resolved":
+            raise HTTPException(status_code=409, detail=f"Approval already resolved: {approval_id}")
+        if status == "expired":
+            raise HTTPException(status_code=409, detail=result.get("reason") or "Approval expired")
+        return result
+
+    # 只读文件浏览与预览
+
+    @app.get("/api/files/tree")
+    async def get_files_tree(
+        path: str = ".",
+        query: str = "",
+        show_hidden: bool = False,
+        svc: WebAgentService = scoped_service,
+    ) -> dict[str, Any]:
+        try:
+            if query.strip():
+                return search_files(svc.assistant.workspace, query, raw_path=path)
+            return list_directory(svc.assistant.workspace, path, show_hidden=show_hidden)
+        except WorkspaceFileError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    @app.get("/api/files/preview")
+    async def get_file_preview(
+        path: str,
+        start_line: int = 1,
+        end_line: int | None = None,
+        svc: WebAgentService = scoped_service,
+    ) -> dict[str, Any]:
+        try:
+            return preview_file(svc.assistant.workspace, path, start_line=start_line, end_line=end_line)
+        except WorkspaceFileError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    # 计划管理
+
+    @app.get("/api/plans")
+    async def list_plans(
+        session_id: str | None = None, svc: WebAgentService = scoped_service
+    ) -> list[dict[str, Any]]:
+        return svc.plans.list_plans(session_id)
+
+    @app.get("/api/plans/{plan_id}")
+    async def get_plan(
+        plan_id: str, version: int | None = None, svc: WebAgentService = scoped_service
+    ) -> dict[str, Any]:
+        plan = svc.plans.get_plan(plan_id, version)
+        if plan is None:
+            raise HTTPException(status_code=404, detail=f"Plan not found: {plan_id}")
+        return svc.plans.serialize_plan(plan)
+
+    @app.post("/api/plans/{plan_id}/confirm")
+    async def confirm_plan(
+        plan_id: str, body: PlanConfirmRequest, svc: WebAgentService = scoped_service
+    ) -> dict[str, Any]:
+        try:
+            plan = svc.plans.confirm_plan(
+                plan_id,
+                body.version,
+                project_id=svc.project_id,
+                acknowledge_changes=body.acknowledge_changes,
+            )
+            return svc.plans.serialize_plan(plan)
+        except PlanValidationError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/plans/{plan_id}/cancel")
+    async def cancel_plan(plan_id: str, svc: WebAgentService = scoped_service) -> dict[str, Any]:
+        try:
+            return svc.plans.cancel_plan(plan_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    # 任务变更、撤销与检查点清理
+
+    @app.get("/api/tasks")
+    async def list_tasks(
+        session_id: str | None = None,
+        include_all: bool = False,
+        svc: WebAgentService = scoped_service,
+    ) -> list[dict[str, Any]]:
+        return [
+            svc.checkpoints.serialize_task(t)
+            for t in svc.checkpoints.list_tasks(session_id, include_all=include_all)
+        ]
+
+    @app.get("/api/tasks/{task_id}")
+    async def get_task(task_id: str, svc: WebAgentService = scoped_service) -> dict[str, Any]:
+        task = svc.checkpoints.get_task(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail=f"Task not found: {task_id}")
+        return svc.checkpoints.serialize_task(task)
+
+    @app.get("/api/tasks/{task_id}/diff")
+    async def get_task_diff(
+        task_id: str,
+        path: str,
+        offset: int = 0,
+        limit: int = 400,
+        svc: WebAgentService = scoped_service,
+    ) -> dict[str, Any]:
+        try:
+            return svc.checkpoints.get_file_diff(task_id, path, offset=offset, limit=limit)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/tasks/{task_id}/keep")
+    async def keep_task_changes(
+        task_id: str, body: TaskKeepRequest | None = None, svc: WebAgentService = scoped_service
+    ) -> dict[str, Any]:
+        try:
+            return svc.checkpoints.keep_changes(task_id, body.paths if body else None)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except CheckpointStorageError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/api/tasks/{task_id}/revert/preflight")
+    async def preflight_task_revert(
+        task_id: str, body: TaskRevertPreflightRequest | None = None, svc: WebAgentService = scoped_service
+    ) -> dict[str, Any]:
+        try:
+            return svc.checkpoints.preflight_revert(task_id, body.paths if body else None)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/tasks/{task_id}/revert")
+    async def execute_task_revert(
+        task_id: str, body: TaskRevertRequest | None = None, svc: WebAgentService = scoped_service
+    ) -> dict[str, Any]:
+        req = body or TaskRevertRequest()
+        try:
+            return svc.checkpoints.execute_revert(
+                task_id,
+                req.paths,
+                allow_partial=req.allow_partial,
+                confirm_delete_new=req.confirm_delete_new,
+                expected_fingerprints=req.expected_fingerprints,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/checkpoints/storage")
+    async def get_checkpoint_storage(svc: WebAgentService = scoped_service) -> dict[str, Any]:
+        return svc.checkpoints.storage_info()
+
+    @app.post("/api/checkpoints/cleanup")
+    async def cleanup_checkpoints(
+        body: CheckpointCleanupRequest | None = None, svc: WebAgentService = scoped_service
+    ) -> dict[str, Any]:
+        req = body or CheckpointCleanupRequest()
+        return svc.checkpoints.cleanup(only_expired=req.only_expired)
 
     resolved_static = static_dir if static_dir is not None else _default_static_dir()
     if resolved_static and resolved_static.is_dir():

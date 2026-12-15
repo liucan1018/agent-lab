@@ -12,7 +12,7 @@ from openai import AsyncOpenAI, OpenAI
 
 from ..config import Config
 from ..credentials import CredentialManager
-from ..models import Message, Response, StreamChunk, ToolCall, TurnOutcome, normalize_finish_reason
+from ..models import Message, Response, StreamChunk, ToolCall, ToolCallDelta
 from ..provider import Provider
 from ._chat_completions import message_to_wire as _message_to_wire
 
@@ -37,7 +37,7 @@ def _to_mapping(value: Any) -> dict[str, Any]:
 def _usage(value: Any) -> dict[str, int] | None:
     if value is None:
         return None
-    # Preserve the provider's prompt_tokens; cache_read_tokens is a subset.
+    # 缓存命中量已包含在 prompt_tokens 中，保留供应商返回的输入总量。
     data = _to_mapping(value)
     result = {key: val for key, val in data.items() if type(val) is int}
     details = data.get("prompt_tokens_details")
@@ -69,80 +69,44 @@ def _response(completion: Any) -> Response:
     )
 
 
-class _StreamState:
-    def __init__(self, model: str) -> None:
-        self.model = model
-        self.content: list[str] = []
-        self.reasoning: list[str] = []
-        self.refusal: list[str] = []
-        self.calls: dict[int, dict[str, str]] = {}
-        self.finish_reason: str | None = None
-        self.usage: dict[str, int] | None = None
-
-    def consume(self, chunk: Any) -> StreamChunk | None:
-        if chunk.model:
-            self.model = chunk.model
-        if chunk.usage is not None:
-            self.usage = _usage(chunk.usage)
-        if not chunk.choices:
-            return None
-        if len(chunk.choices) != 1 or chunk.choices[0].index not in (0, None):
-            raise ValueError("Expected exactly one chat completion choice")
-        choice = chunk.choices[0]
-        delta = choice.delta
-        _reject_legacy_function_call(delta, choice.finish_reason)
-        content = delta.content or ""
-        if content:
-            self.content.append(content)
-        metadata = {}
-        reasoning = getattr(delta, "reasoning_content", None)
-        if reasoning is not None:
-            self.reasoning.append(reasoning)
-            metadata["reasoning_content"] = reasoning
-        refusal = getattr(delta, "refusal", None)
-        if refusal is not None:
-            self.refusal.append(refusal)
-            metadata["refusal"] = refusal
-        for item in delta.tool_calls or []:
-            call = self.calls.setdefault(item.index, {"id": "", "name": "", "arguments": ""})
-            if item.id and item.id != call["id"]:
-                call["id"] += item.id
-            if item.function:
-                if item.function.name and item.function.name != call["name"]:
-                    call["name"] += item.function.name
-                call["arguments"] += item.function.arguments or ""
-        if choice.finish_reason is not None:
-            self.finish_reason = choice.finish_reason
-        return StreamChunk(content=content, metadata=metadata or None) if content or metadata else None
-
-    def final(self) -> StreamChunk:
-        calls = []
-        refusal = "".join(self.refusal) if self.refusal else None
-        outcome = normalize_finish_reason(self.finish_reason, bool(self.calls), has_refusal=bool(refusal))
-        for _, call in sorted(self.calls.items()):
-            if (not call["id"].strip() or not call["name"].strip()) and outcome not in (
-                TurnOutcome.COMPLETED, TurnOutcome.TOOL_CALLS,
-            ):
-                # A truncated or aborted stream may end before identifiers arrive.
-                continue
-            calls.append(ToolCall.model_validate({
-                "id": call["id"],
-                "function": {"name": call["name"], "arguments": call["arguments"]},
-            }))
-        response = Response(
-            content="".join(self.content), model=self.model,
-            tool_calls=calls or None, reasoning_content="".join(self.reasoning) if self.reasoning else None,
-            refusal=refusal,
-            usage=self.usage, finish_reason=self.finish_reason,
+def _stream_chunk(chunk: Any) -> StreamChunk:
+    """逐帧转换 SDK 数据，保留仅含用量的帧以及尚未拼完的工具参数。"""
+    usage = _usage(chunk.usage)
+    if not chunk.choices:
+        return StreamChunk(content="", model=chunk.model, usage=usage)
+    if len(chunk.choices) != 1 or chunk.choices[0].index not in (0, None):
+        raise ValueError("Expected exactly one chat completion choice")
+    choice = chunk.choices[0]
+    delta = choice.delta
+    _reject_legacy_function_call(delta, choice.finish_reason)
+    metadata = {}
+    for field in ("reasoning_content", "refusal"):
+        value = getattr(delta, field, None)
+        if value is not None:
+            metadata[field] = value
+    calls = [
+        ToolCallDelta(
+            index=item.index,
+            id=item.id,
+            name=item.function.name if item.function else None,
+            arguments=item.function.arguments if item.function else None,
         )
-        return StreamChunk(content="", finish_reason=self.finish_reason, tool_calls=calls or None, usage=self.usage, response=response)
+        for item in delta.tool_calls or []
+    ]
+    return StreamChunk(
+        content=delta.content or "",
+        model=chunk.model,
+        metadata=metadata or None,
+        tool_call_deltas=calls or None,
+        finish_reason=choice.finish_reason,
+        usage=usage,
+    )
 
 
 class OpenAIProvider(Provider):
-    """基于 OpenAI SDK 的单 choice 适配器。
+    """每次请求只支持一个候选回复。
 
-    可注入同步或异步客户端以及凭据管理器；未注入的客户端按需创建。
-    close/aclose 会关闭对应客户端，包括注入的客户端。
+    未注入的客户端按需创建。close 和 aclose 也会关闭调用方注入的对应客户端。
     """
 
     _message_to_wire = staticmethod(_message_to_wire)
@@ -191,7 +155,7 @@ class OpenAIProvider(Provider):
     def _client_kwargs(self, *, async_client: bool = False) -> dict[str, Any]:
         options = self._client_options.copy()
         if self._credentials.has_persistent_store and self.config.api_key is None:
-            # Pin the same endpoint in the SDK and its per-request credential lookup.
+            # 固定请求端点，确保逐次解析凭据时校验的地址与 SDK 实际访问的地址一致。
             endpoint = options.get("base_url")
             if endpoint is None:
                 endpoint = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
@@ -207,8 +171,7 @@ class OpenAIProvider(Provider):
                     return secret.get_secret_value()
                 options["api_key"] = resolve_sync_key
             return options
-        # An explicitly supplied manager owns key selection: never let the SDK
-        # silently fall back to a different environment variable in that case.
+        # 显式注入凭据管理器时由它决定密钥来源，避免 SDK 另行读取环境变量。
         if self._require_api_key or self._strict_credentials:
             api_key = self._credentials.require(self._credential_provider, api_key=self.config.api_key)
         else:
@@ -220,8 +183,7 @@ class OpenAIProvider(Provider):
     def _new_client(self, factory: type[_Client], *, async_client: bool = False) -> _Client:
         client = factory(**self._client_kwargs(async_client=async_client))
         if not self._inherit_openai_headers:
-            # The SDK merges OPENAI_CUSTOM_HEADERS even when base_url and api_key
-            # are explicit. Discard that map before publishing our own client.
+            # SDK 即使收到显式端点和密钥也会合并环境变量中的请求头，切换供应商时需清除。
             client._custom_headers = {}
             client.organization = None
             client.project = None
@@ -294,32 +256,24 @@ class OpenAIProvider(Provider):
         params = self._params(messages, model, tools, req_kwargs, stream=True)
         client = self._client_with_retries(self._sync(), max_retries)
         stream = client.chat.completions.create(**params)
-        state = _StreamState(model)
         try:
             for chunk in stream:
-                event = state.consume(chunk)
-                if event is not None:
-                    yield event
+                yield _stream_chunk(chunk)
         finally:
             with contextlib.suppress(Exception):
                 stream.close()
-        yield state.final()
 
     async def achat_stream(self, messages: list[Message], *, model: str, tools: list[dict] | None = None, **kwargs: Any) -> AsyncIterator[StreamChunk]:
         max_retries, req_kwargs = self._pop_max_retries(kwargs)
         params = await self._aparams(messages, model, tools, req_kwargs, stream=True)
         client = self._client_with_retries(self._async(), max_retries)
         stream = await client.chat.completions.create(**params)
-        state = _StreamState(model)
         try:
             async for chunk in stream:
-                event = state.consume(chunk)
-                if event is not None:
-                    yield event
+                yield _stream_chunk(chunk)
         finally:
             with contextlib.suppress(Exception):
                 await stream.close()
-        yield state.final()
 
     def close(self) -> None:
         if self._sync_client is not None:

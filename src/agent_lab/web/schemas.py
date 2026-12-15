@@ -27,13 +27,23 @@ from core.events import (
 from llm.models import Message
 
 ApprovalPolicyLiteral = Literal["auto", "safe", "ask"]
+WorkModeLiteral = Literal["ask", "plan", "agent"]
 
 
 class PendingApprovalInfo(BaseModel):
     approval_id: str
     session_id: str
+    task_id: str | None = None
+    project_id: str = ""
     tool_name: str
     args: dict[str, Any] = Field(default_factory=dict)
+    relative_path: str | None = None
+    operation_type: Literal["create", "modify", "command", "other"] = "other"
+    preview_diff: str | None = None
+    full_content_preview: str | None = None
+    impact_note: str | None = None
+    file_sha256_before: str | None = None
+    args_hash: str | None = None
     timestamp: float
 
 
@@ -66,10 +76,17 @@ class SessionSummary(BaseModel):
     entries: int
     is_active: bool = False
     is_running: bool = False
+    pinned: bool = False
+    archived: bool = False
+    manual_title: bool = False
+    updated_at: str | None = None
+    compaction_floor: str | None = None
 
 
 class SessionRenameRequest(BaseModel):
-    name: str = Field(default="", max_length=120)
+    name: str | None = Field(default=None, max_length=120)
+    pinned: bool | None = None
+    archived: bool | None = None
 
 
 class ToolInfo(BaseModel):
@@ -91,6 +108,8 @@ class TimelineToolCall(BaseModel):
 
 class TimelineMessage(BaseModel):
     id: str
+    entry_id: str | None = None
+    branch_entry_id: str | None = None
     role: Literal["user", "assistant", "system"]
     content: str = ""
     reasoning: str = ""
@@ -98,12 +117,26 @@ class TimelineMessage(BaseModel):
     model: str | None = None
     stop_reason: str | None = None
     timestamp: float | None = None
+    can_branch: bool = False
+    can_rewind: bool = False
+    before_compaction_floor: bool = False
 
 
 class SessionMessagesResponse(BaseModel):
     session_id: str | None = None
     messages: list[TimelineMessage] = Field(default_factory=list)
     event_seq: int = 0
+    active_task_id: str | None = None
+    compaction_floor: str | None = None
+    branches: list[dict[str, Any]] = Field(default_factory=list)
+    checkpoint_notice: dict[str, Any] | None = None
+
+
+class ContextFileRef(BaseModel):
+    path: str = Field(..., min_length=1, max_length=1024)
+    start_line: int | None = Field(default=None, ge=1)
+    end_line: int | None = Field(default=None, ge=1)
+    sha256: str | None = None
 
 
 class ChatRequest(BaseModel):
@@ -111,14 +144,76 @@ class ChatRequest(BaseModel):
     draft: bool = False
     model_version: str | None = None
     session_id: str | None = None
+    mode: WorkModeLiteral | None = None
+    plan_id: str | None = None
+    plan_version: int | None = None
+    acknowledge_plan_changes: bool = False
+    client_request_id: str | None = Field(default=None, max_length=128)
+    context_refs: list[ContextFileRef] = Field(default_factory=list)
 
 
 class ApprovalDecisionRequest(BaseModel):
     approved: bool
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class TaskKeepRequest(BaseModel):
+    paths: list[str] | None = None
+
+
+class TaskRevertPreflightRequest(BaseModel):
+    paths: list[str] | None = None
+
+
+class TaskRevertRequest(BaseModel):
+    paths: list[str] | None = None
+    allow_partial: bool = False
+    confirm_delete_new: bool = True
+    expected_fingerprints: dict[str, str | None] | None = None
+
+
+class PlanConfirmRequest(BaseModel):
+    version: int = Field(..., ge=1)
+    acknowledge_changes: bool = False
+
+
+class CheckpointCleanupRequest(BaseModel):
+    only_expired: bool = True
 
 
 class CompactRequest(BaseModel):
     instructions: str | None = None
+
+
+class SteerRequest(BaseModel):
+    message: str = Field(..., min_length=1)
+    client_request_id: str | None = Field(default=None, max_length=128)
+
+
+class QueueEnqueueRequest(BaseModel):
+    message: str = Field(..., min_length=1)
+    mode: WorkModeLiteral | None = None
+    context_refs: list[ContextFileRef] = Field(default_factory=list)
+    client_request_id: str | None = Field(default=None, max_length=128)
+
+
+class QueueReorderRequest(BaseModel):
+    queue_ids: list[str] = Field(default_factory=list)
+
+
+class SessionExportRequest(BaseModel):
+    include_reasoning: bool = False
+    include_tool_outputs: bool = False
+    include_attachments: bool = False
+
+
+class SessionForkRequest(BaseModel):
+    entry_id: str = Field(..., min_length=1)
+    name: str | None = Field(default=None, max_length=120)
+
+
+class SessionRewindRequest(BaseModel):
+    entry_id: str = Field(..., min_length=1)
 
 
 class ConfigUpdateRequest(BaseModel):
@@ -149,13 +244,7 @@ def extract_text_content(content: Any) -> str:
 
 
 def messages_to_timeline(messages: list[Message]) -> list[TimelineMessage]:
-    """将 Session 中的扁平 Message 序列折叠为适合前端渲染的时间线消息列表。
-
-    规则：
-    - `user` / `system` 直接作为独立消息；
-    - `assistant` 提取正文、reasoning_content 与 tool_calls；
-    - 紧随其后的 `role="tool"` 结果按 `tool_call_id` 关联回对应 assistant 的 tool_calls。
-    """
+    """将历史消息转换为时间线。按 tool_call_id 把工具结果合并到发起调用的助手消息中。"""
     timeline: list[TimelineMessage] = []
     tool_index: dict[str, TimelineToolCall] = {}
 
@@ -274,6 +363,7 @@ def serialize_agent_event(event: Event) -> dict[str, Any] | None:
                 "reasoning": str(meta.get("reasoning_content") or ""),
                 "model": meta.get("model"),
                 "stop_reason": meta.get("stop_reason"),
+                "usage": meta.get("usage") if isinstance(meta.get("usage"), dict) else None,
             },
         }
     if isinstance(event, ToolExecutionStart):
@@ -316,6 +406,10 @@ def serialize_agent_event(event: Event) -> dict[str, Any] | None:
                 "tokens_before": event.tokens_before,
                 "tokens_after": event.tokens_after,
                 "summarized_count": event.summarized_count,
+                "covered_count": event.covered_count,
+                "summary_usage": event.summary_usage,
+                "summary_model": event.summary_model,
+                "duration_ms": event.duration_ms,
             },
         }
     if isinstance(event, AutoRetryStart):
@@ -349,7 +443,7 @@ def serialize_agent_event(event: Event) -> dict[str, Any] | None:
 
 
 def format_sse(payload: dict[str, Any]) -> str:
-    """将统一事件字典格式化为标准 SSE 数据帧（携带可选事件序列号 id 供断线重连）。"""
+    """编码为 SSE 数据帧，可附带供断线续传的事件序号。"""
     event_type = payload.get("type", "message")
     body = json.dumps(payload, ensure_ascii=False)
     seq = payload.get("seq")

@@ -1,4 +1,4 @@
-"""工具执行轮次：Preflight 广播、Hook 审批与改参、并发/串行批执行与异常中断配对合成。"""
+"""处理工具审批、批量执行和结果回写。"""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from core.events import (
 )
 from core.hooks import HookResult, ToolCallHook, ToolResultHook
 from core.registry import ToolRegistry
+from core.scheduler.model_plan import PLAN, execute_plan
 from core.tool_history import _INTERRUPTED_TOOL_RESULT
 from core.tools import ToolResult
 from llm.models import Message, MessageContent, ToolCall
@@ -27,14 +28,14 @@ from .cancel import CancellationToken
 
 
 def _as_messages(items: Sequence[Message | MessageContent]) -> list[Message]:
-    """安全归一化字符串或消息序列为标准 Message 列表。"""
+    """保留已有消息，将其余输入包装为用户消息。"""
     return [
         m if isinstance(m, Message) else Message(role="user", content=m) for m in items
     ]
 
 
 def _coerce_tool_call(tc: Any) -> ToolCall:
-    """安全归一化工具调用为 ToolCall 实体，Never-Throw 捕获畸形入参。"""
+    """统一调用格式，在标识和名称有效时保留参数解析错误。"""
     if isinstance(tc, ToolCall):
         return tc
     try:
@@ -60,7 +61,7 @@ def _synthesize_interrupted_tool_calls(
     *,
     reason: str = _INTERRUPTED_TOOL_RESULT,
 ) -> list[Message]:
-    """统一生成标准的中断工具结果，保证 assistant(tool_calls) 与 tool 结果配对闭合。"""
+    """为未执行的调用补齐同 ID 的工具结果。"""
     res = []
     for tc in tool_calls:
         c = _coerce_tool_call(tc)
@@ -77,7 +78,7 @@ def _synthesize_interrupted_tool_calls(
 async def _fail_tool_calls_from_truncated_message(
     tool_calls: Sequence[Any],
 ) -> AsyncIterator[Event]:
-    """当模型因触达 Token 上限导致输出截断 (stop_reason='length') 时，安全拦截所有工具调用。"""
+    """回复被截断时，工具参数可能不完整，所有调用都返回失败。"""
     for tc in tool_calls:
         call = _coerce_tool_call(tc)
         yield ToolExecutionStart(
@@ -121,8 +122,9 @@ async def _execute_tools_turn(
         | None
     ) = None,
     signal: CancellationToken | None = None,
+    capture: Callable[[ToolResult], None] | None = None,
 ) -> AsyncIterator[Event]:
-    """专职工具批处理执行车间：Preflight 广播 -> 审批改参 -> 并发批执行 -> 结果改写 -> 结果广播。"""
+    """按调用顺序审批，批量执行通过审批的工具，再按原顺序返回结果。"""
     parsed_calls: list[ToolCall] = [_coerce_tool_call(tc) for tc in tool_calls]
     for call in parsed_calls:
         yield ToolExecutionStart(
@@ -132,7 +134,11 @@ async def _execute_tools_turn(
     prepared_calls: list[tuple[int, ToolCall, dict[str, Any]]] = []
     direct_results: dict[int, ToolResult] = {}
 
+    has_plan = registry.get(PLAN) is None and any(c.name == PLAN for c in parsed_calls)
     for idx, call in enumerate(parsed_calls):
+        if has_plan and len(parsed_calls) != 1:
+            direct_results[idx] = ToolResult(ok=False, error="Call execute_plan alone")
+            continue
         if call.error is not None:
             direct_results[idx] = ToolResult(ok=False, error=call.error)
             continue
@@ -212,8 +218,38 @@ async def _execute_tools_turn(
             for _, call, current_args in prepared_calls
         ]
 
+        # 计划节点可以并发执行，但交互审批需要逐个处理。
+        approval_lock = asyncio.Lock()
+        stopped = False
+
+        async def approve_node(hook: ToolCallHook) -> HookResult | None:
+            async with approval_lock:
+                if stopped or (signal and signal.is_cancelled()):
+                    return HookResult(block=True, reason="Plan stopped")
+                if before_tool_call is None:
+                    return None
+                decision = before_tool_call(hook)
+                return await decision if inspect.isawaitable(decision) else decision
+
+        async def dispatch(key: str, name: str, args: dict[str, Any]) -> ToolResult:
+            nonlocal stopped
+            child = ToolCall(id=f"{parsed_calls[0].id}:{key}", name=name, args=args)
+            captured: list[ToolResult] = []
+            async for event in _execute_tools_turn(
+                tool_calls=[child], registry=registry, signal=signal,
+                before_tool_call=approve_node, after_tool_call=after_tool_call,
+                capture=captured.append,
+            ):
+                # 模型只发起了外层计划调用。子任务只上报进度，历史中仅写入计划的汇总结果。
+                if isinstance(event, (ToolExecutionStart, ToolExecutionUpdate, ToolExecutionEnd)):
+                    safe_put(event)
+            stopped |= captured[0].terminate
+            return captured[0]
+
         async def _run_batch() -> list[ToolResult]:
             try:
+                if has_plan:
+                    return [await execute_plan(prepared_calls[0][2], registry, signal, dispatch)]
                 return await registry.execute_batch(calls_to_run, signal=signal)
             finally:
                 safe_put(_SENTINEL)
@@ -253,6 +289,7 @@ async def _execute_tools_turn(
             idx, ToolResult(ok=False, error=_INTERRUPTED_TOOL_RESULT)
         )
         obs = res.serialize()
+        payload = res.data if res.ok else obs
         is_err = not res.ok
         effective_terminate = res.terminate
 
@@ -291,6 +328,7 @@ async def _execute_tools_turn(
                         text_view = obs
                         is_err = True
                     elif decision.updated_result is not None:
+                        payload = decision.updated_result
                         obs = decision.updated_result
                         text_view = str(decision.updated_result)
                         if decision.is_error is not None:
@@ -303,6 +341,10 @@ async def _execute_tools_turn(
                 obs = f"Error in after_tool_call for '{call.name}': {exc}"
                 text_view = obs
                 is_err = True
+
+        if capture is not None:
+            capture(ToolResult(ok=not is_err, data=None if is_err else payload,
+                               error=text_view if is_err else None, terminate=effective_terminate))
 
         yield ToolExecutionEnd(
             tool_call_id=call.id,
@@ -325,6 +367,7 @@ async def _execute_tools_turn(
         yield MessageStart(tool_msg)
         yield MessageEnd(tool_msg)
 
+    # 先发完配对结果，再向调用方传播取消异常。
     if cancelled_exc is not None:
         raise cancelled_exc
 

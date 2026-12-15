@@ -122,7 +122,7 @@ def test_session_compaction_cache_is_isolated_per_branch(tmp_path: Path) -> None
         retained_tail=[],
         tokens_before=100,
     )
-    # 回退到根节点并开启新分支（清掉 floor 模拟旧会话或未压缩前分支）
+    # 清除压缩下限以模拟旧会话，然后从根节点另开分支。
     session.compaction_floor = None
     session.rewind(e1.id)
     session.add_message("assistant", "branch-b")
@@ -143,7 +143,7 @@ def test_context_manager_set_budget_updates_default_keep_recent_and_anchors_tail
     new_msg = Message(role="assistant", content="after-tail")
     ctx.restore_cache(
         summary="old summary",
-        covered_count=10,  # 故意设成大于实际列表长度的偏移下标
+        covered_count=10,  # 模拟保存的偏移量超过当前历史长度。
         retained_tail=[tail_msg.model_dump()],
     )
     view = asyncio.run(ctx.prepare([Message(role="system", content="sys"), tail_msg, new_msg]))
@@ -161,18 +161,16 @@ def test_task_store_atomic_validation_and_delete_unblocks(tmp_path: Path) -> Non
         t1 = await store.create("step 1")
         t2 = await store.create("step 2", blocked_by=[t1.id])
 
-        # 包含无效依赖时不应残留有效依赖
+        # 批量添加依赖时，任一无效依赖都应使整批变更失效。
         t3 = await store.create("step 3")
         with pytest.raises(KeyError):
             await store.update(t3.id, add_blocked_by=[t1.id, "missing_task"])
         assert store.get(t3.id).blocked_by == []
 
-        # 删除上游任务应自动解除下游 blocked_by
         _, unblocked = await store.update(t1.id, status="deleted")
         assert unblocked == [t2.id]
         assert store.get(t2.id).blocked_by == []
 
-        # batch_write 遵守单 in_progress 约束
         with pytest.raises(ValueError, match="in progress"):
             await store.batch_write([
                 {"id": t2.id, "status": "in_progress"},
@@ -328,6 +326,6 @@ def test_auth_manager_concurrent_refresh_reuses_rotated_credential(tmp_path: Pat
     future_ms = int(time.time() * 1000) + 3_600_000
     manager.set_oauth("antigravity", "fresh-token", "refresh", future_ms, client_id="cid", client_secret="csec")
 
-    # 模拟第二个并发请求拿着过期前的 expected_access 进入 refresh_oauth
+    # 模拟第二个并发请求仍持有刷新前的访问令牌。
     result = manager.refresh_oauth("antigravity", expected_access="stale-token")
     assert result.access.get_secret_value() == "fresh-token"

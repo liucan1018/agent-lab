@@ -1,10 +1,4 @@
-"""Claude Code Plugin system - 自包含功能聚合与分发包管理。
-
-对齐 Claude Code 官方 Plugin 标准规范与 OpenHands 实践：
-- Manifest 解析：支持 .claude-plugin/plugin.json 与 .plugin/plugin.json，支持无 manifest 时的目录名推断兜底；
-- 组件目录映射：skills/（或 commands/ 兼容，或根级 SKILL.md 简写）、agents/、.mcp.json；
-- 资源解构与分发：PluginManager 扫描后将解构目录无缝提供给 SkillManager、SubagentManager 及 MCP 客户端。
-"""
+"""从插件清单或目录布局识别插件，收集技能、子代理和 MCP 配置路径。"""
 
 from __future__ import annotations
 
@@ -50,7 +44,7 @@ class PluginAuthor:
 
 @dataclass(frozen=True)
 class PluginManifest:
-    """插件元数据清单。对齐 Claude Code plugin.json 结构。"""
+    """兼容 Claude Code 的 plugin.json 清单格式。"""
 
     name: str
     version: str = "1.0.0"
@@ -106,7 +100,6 @@ class Plugin:
             except Exception as e:
                 logger.warning(f"Failed to parse manifest at {manifest_path}: {e}")
 
-        # 智能兜底推断（无清单或清单损坏）
         fallback_manifest = PluginManifest(
             name=p.name,
             version="1.0.0",
@@ -123,29 +116,26 @@ class Plugin:
         commands = self.path / "commands"
         if commands.is_dir():
             return commands
-        # 官方单 skill 简写：根目录直接有 SKILL.md
         if (self.path / "SKILL.md").is_file():
             return self.path
         return None
 
     @property
     def agents_dir(self) -> Path | None:
-        """返回子代理目录 agents/。"""
         agents = self.path / "agents"
         return agents if agents.is_dir() else None
 
     @property
     def mcp_config_path(self) -> Path | None:
-        """返回 MCP 配置文件路径 .mcp.json。"""
         mcp = self.path / ".mcp.json"
         return mcp if mcp.is_file() else None
 
 
 class PluginManager:
-    """管理 Claude Code 格式插件的发现、解析与子资源目录解构提取。"""
+    """扫描插件并按资源类型提供目录或配置文件路径。"""
 
     def __init__(self, dirs: Sequence[str | Path] | None = None) -> None:
-        """构造即发现：None → 探测 <cwd>/.agents/plugins；[] → 禁用；非空 → 显式目录。"""
+        """未指定目录时扫描当前工作区的 .agents/plugins，传入空列表可禁用扫描。"""
         self.plugins: dict[str, Plugin] = {}
         if dirs is None:
             default_dir = Path.cwd() / ".agents" / "plugins"
@@ -192,13 +182,11 @@ class PluginManager:
             logger.warning(f"Failed to discover plugins from {root}: {e}")
 
     def get_skill_dirs(self) -> list[Path]:
-        """收集所有启用插件的 skills 目录。"""
         return [p.skills_dir for p in self.plugins.values() if p.enabled and p.skills_dir]
 
     def get_subagent_dirs(self) -> list[Path]:
-        """收集所有启用插件的 agents 目录。"""
         return [p.agents_dir for p in self.plugins.values() if p.enabled and p.agents_dir]
 
     def get_mcp_config_paths(self) -> list[Path]:
-        """收集所有启用插件的 .mcp.json 配置文件路径（仅做清单发现，需由上层 MCP 客户端按需接入）。"""
+        """仅返回 MCP 配置文件路径，连接由调用方建立。"""
         return [p.mcp_config_path for p in self.plugins.values() if p.enabled and p.mcp_config_path]

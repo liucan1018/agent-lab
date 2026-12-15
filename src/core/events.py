@@ -1,8 +1,4 @@
-"""事件 dataclass —— Agent 循环生命周期纯只读事实广播通知（对齐 Pi 架构）。
-
-所有的 Event 均为不可变 (frozen) 事实数据结构，自动带 timestamp，单向向外广播，绝不包含控制拦截逻辑。
-控制流拦截与参数改写已正交解耦至 hooks.py。
-"""
+"""运行时事件只用于通知订阅者。需要阻断执行或改写参数时使用 hooks 模块。"""
 
 from __future__ import annotations
 
@@ -34,14 +30,9 @@ __all__ = [
 ]
 
 
-# ── 纯只读生命周期事实事件基类
 @dataclass(frozen=True)
 class Event:
-    """生命周期事实事件基类（纯只读广播，不可变）。
-
-    自动带 timestamp（Unix 秒，实例化时刻）。
-    使用 field(init=False) + __post_init__ 注入，避免子类非默认字段顺序限制，并暴露类型。
-    """
+    """事件创建时记录 Unix 时间戳，单位为秒。"""
 
     timestamp: float = field(init=False)
 
@@ -49,10 +40,9 @@ class Event:
         object.__setattr__(self, "timestamp", time.time())
 
 
-# ── Agent 宏观生命周期事件
 @dataclass(frozen=True)
 class AgentStart(Event):
-    """Agent 全流程开始通知。"""
+    """一次运行开始，可包含多轮模型调用。"""
 
     system_prompt: str = ""
     user_input: str = ""
@@ -60,31 +50,29 @@ class AgentStart(Event):
 
 @dataclass(frozen=True)
 class AgentEnd(Event):
-    """Agent 全流程结束通知。"""
+    """本次运行结束，附带完整历史和停止原因。"""
 
     messages: list[Message]
     final_text: str | None
     iterations: int
-    stop_reason: str  # end_turn, cancelled, blocked, error, refusal, content_filter, max_turns
+    stop_reason: str
 
 
-# ── Turn 微观轮次生命周期事件
 @dataclass(frozen=True)
 class TurnStart(Event):
-    """单轮推理迭代开始通知。"""
+    """轮次编号从 1 开始。"""
 
     iteration: int
 
 
 @dataclass(frozen=True)
 class TurnEnd(Event):
-    """单轮推理迭代结束通知（严格保证成对闭合）。"""
+    """本轮结束。若请求在调用模型前被阻断，助手消息为空。"""
 
     message: Message | None = None
     tool_results: list[Message] = field(default_factory=list)
 
 
-# ── 消息流生命周期事件
 @dataclass(frozen=True)
 class MessageStart(Event):
     """消息加入对话流通知。"""
@@ -94,7 +82,7 @@ class MessageStart(Event):
 
 @dataclass(frozen=True)
 class MessageUpdate(Event):
-    """流式 Token 增量更新通知（打字机专用）。"""
+    """流式消息的当前快照及本次增量。"""
 
     message: Message
     chunk: StreamChunk | None = None
@@ -102,15 +90,14 @@ class MessageUpdate(Event):
 
 @dataclass(frozen=True)
 class MessageEnd(Event):
-    """消息完整落地通知。"""
+    """一条消息已组装完成。"""
 
     message: Message
 
 
-# ── 工具执行事实生命周期事件
 @dataclass(frozen=True)
 class ToolExecutionStart(Event):
-    """工具开始执行通知（Preflight 阶段按 source order 发射）。"""
+    """按模型给出的顺序在审批前发出，后续仍可能被拦截。"""
 
     tool_call_id: str
     tool_name: str
@@ -129,7 +116,7 @@ class ToolExecutionUpdate(Event):
 
 @dataclass(frozen=True)
 class ToolExecutionEnd(Event):
-    """工具执行完毕通知（Completion 阶段按完成顺序发射）。"""
+    """批次内按调用顺序报告最终结果，包括被拒绝或中断的调用。"""
 
     tool_call_id: str
     tool_name: str
@@ -138,14 +125,17 @@ class ToolExecutionEnd(Event):
     terminate: bool = False
 
 
-# ── 系统内部状态事件
 @dataclass(frozen=True)
 class ContextCompacted(Event):
-    """上下文压缩事件通知。"""
+    """记录压缩前后的用量估算和本次摘要覆盖的消息数。"""
 
     tokens_before: int
     tokens_after: int
     summarized_count: int
+    covered_count: int | None = None
+    summary_usage: dict[str, Any] | None = None
+    summary_model: str | None = None
+    duration_ms: int | None = None
 
     @classmethod
     def from_info(cls, info: CompactionInfo) -> ContextCompacted:
@@ -153,6 +143,10 @@ class ContextCompacted(Event):
             tokens_before=info.tokens_before,
             tokens_after=info.tokens_after,
             summarized_count=info.summarized_count,
+            covered_count=info.covered_count,
+            summary_usage=info.summary_usage,
+            summary_model=info.summary_model,
+            duration_ms=info.duration_ms,
         )
 
 
@@ -164,10 +158,9 @@ class ToolsChanged(Event):
     name: str
 
 
-# ── 模型自动重试事实事件（对齐 Pi auto_retry_start / auto_retry_end 规范）
 @dataclass(frozen=True)
 class AutoRetryStart(Event):
-    """大模型请求遭遇瞬时抖动（429/5xx/网络断流），启动自动重试通知。"""
+    """模型请求遇到临时错误，即将等待并重试。"""
 
     attempt: int
     max_attempts: int
@@ -177,7 +170,7 @@ class AutoRetryStart(Event):
 
 @dataclass(frozen=True)
 class AutoRetryEnd(Event):
-    """大模型自动重试终态通知（成功恢复或重试耗尽）。"""
+    """记录重试是否成功及最后一次错误。"""
 
     success: bool
     attempt: int

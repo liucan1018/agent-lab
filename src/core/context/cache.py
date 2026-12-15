@@ -22,6 +22,7 @@ class CompactionInfo:
     retained_tail: list[dict[str, Any]]
     summary_usage: dict[str, Any] | None
     summary_model: str | None
+    duration_ms: int | None = None
 
 
 def system_count(messages: list[Message]) -> int:

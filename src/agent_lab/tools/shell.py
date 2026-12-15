@@ -1,4 +1,4 @@
-"""工作区命令执行工具：bash（支持超时、取消中断、进程树清理、有界内存缓冲与输出截断）。"""
+"""在工作区执行命令，限制输出缓冲区大小，并在超时或取消时清理进程树。"""
 
 from __future__ import annotations
 
@@ -70,7 +70,7 @@ _SENSITIVE_ENV_EXACT = frozenset({
 
 
 def _build_sanitized_env() -> dict[str, str]:
-    """构造子进程环境变量，剥离已知敏感凭据以避免通过 bash 工具外泄。"""
+    """从子进程环境中移除已知的敏感凭据。"""
     sanitized: dict[str, str] = {}
     for key, value in os.environ.items():
         upper = key.upper()
@@ -85,8 +85,6 @@ def _build_sanitized_env() -> dict[str, str]:
 
 
 def make_bash_tool(workspace: Path) -> Tool:
-    """在工作区内执行 shell 命令（支持取消信号、有界流捕获与超时保护）。"""
-
     @tool(
         name="bash",
         is_parallel_safe=False,

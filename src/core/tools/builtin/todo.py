@@ -1,4 +1,4 @@
-"""统一待办任务工具：基于 TaskStore 的单一标准 todo 工具。"""
+"""通过内置的 todo 工具维护工作区待办任务。"""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ Rules:
 
 
 def make_todo_tool(store: TaskStore) -> Tool:
-    """生成单一统一的标准 todo 工具（对标 Pi & Hermes-Agent）。"""
+    """将待办操作绑定到指定的任务仓库。"""
 
     @tool(
         name="todo",
@@ -186,7 +186,7 @@ def make_todo_tool(store: TaskStore) -> Tool:
 
 
 class TaskGuardHook:
-    """任务收尾早退守卫钩子（对标 Pi 扩展架构）：在 TurnEnd 时检查未结清工单，通过 steer 提醒大模型。"""
+    """模型准备结束时，提醒它检查仍在进行的任务。每次运行对同一任务最多提醒一次。"""
 
     def __init__(self, task_store: TaskStore, steer_fn: Callable[[str], None]) -> None:
         self.task_store = task_store
@@ -194,11 +194,10 @@ class TaskGuardHook:
         self.nudged_ids: set[str] = set()
 
     def on_agent_start(self, event: AgentStart) -> None:
-        """会话开始时重置已提醒集合。"""
         self.nudged_ids.clear()
 
     def on_turn_end(self, event: TurnEnd) -> None:
-        """Turn 结束时检查：若正常结束且无工具调用且仍有 in_progress 任务，发起 steer 提醒。"""
+        """没有工具结果且本轮未异常终止时，选取一项尚未提醒的任务。"""
         if event.tool_results:
             return
         stop_reason = (event.message.metadata or {}).get("stop_reason") if event.message else None

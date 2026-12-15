@@ -239,7 +239,7 @@ async def test_subagent_inherits_parent_tool_hooks_and_blocks_bypass(tmp_path):
     assert task.status is SubagentTaskStatus.COMPLETED
     assert task.result == "Subagent finished"
     assert executed == ["safe_read"]
-    # 验证父 AgentStartHook 不会覆盖子代理自己的 system prompt
+    # 子代理必须保留自己的系统提示，不能被父代理的启动钩子覆盖。
     assert llm.calls[0]["messages"][0].text_content != "PARENT_ONLY_PROMPT"
     second_turn_tools = [m for m in llm.calls[1]["messages"] if m.role == "tool"]
     assert second_turn_tools[0].metadata["is_error"] is True

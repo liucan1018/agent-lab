@@ -1,4 +1,4 @@
-"""Provider 抽象基类：统一接口，翻译全在子类内部。"""
+"""定义模型供应商的公共接口，由各适配器负责协议转换。"""
 
 from __future__ import annotations
 
@@ -29,13 +29,13 @@ async def _aclose_async_iterator(iterator: AsyncIterator[Any]) -> None:
 
 
 class Provider(ABC):
-    """各 provider 的统一接口。"""
+    """提供同步与异步对话接口，支持通过上下文管理器关闭客户端。"""
 
     def close(self) -> None:
-        """释放同步资源；无资源的实现可使用默认行为。"""
+        """释放同步资源，默认无需清理。"""
 
     async def aclose(self) -> None:
-        """释放异步资源；无资源的实现可使用默认行为。"""
+        """释放异步资源，默认无需清理。"""
 
     def __enter__(self) -> Provider:
         return self
@@ -56,7 +56,7 @@ class Provider(ABC):
         *,
         credentials: CredentialManager | None = None,
     ):
-        """统一构造契约：所有 provider 都收 Config，可选注入 CredentialManager。"""
+        """从模型配置构建适配器，可注入凭据管理器。"""
 
     @abstractmethod
     def chat(
@@ -78,7 +78,7 @@ class Provider(ABC):
         tools: list[dict] | None = None,
         **kwargs,
     ) -> Iterator[StreamChunk]:
-        """同步流式。"""
+        """逐块返回统一增量，迭代结束后由 StreamAccumulator 组装完整响应。"""
 
     @abstractmethod
     async def achat(
@@ -100,10 +100,10 @@ class Provider(ABC):
         tools: list[dict] | None = None,
         **kwargs,
     ) -> AsyncIterator[StreamChunk]:
-        """异步流式。"""
+        """返回异步增量流。finish_reason 之后仍可能收到 usage。"""
         yield StreamChunk(
             content=""
-        )  # 抽象标记：子类必须实现为异步生成器（基类永不执行）
+        )  # 保留 yield，使抽象方法与子类具有相同的异步生成器签名。
 
     async def astream_events(
         self,
@@ -114,13 +114,10 @@ class Provider(ABC):
         signal: Any | None = None,
         **kwargs,
     ) -> AsyncIterator[StreamEvent]:
-        """异步高阶流式事件流（对标 Tau stream_response）。
-
-        默认实现：使用 StreamAccumulator 包装底层 achat_stream 原始流。
-        """
+        """将原始响应流聚合为消息事件，退出迭代时关闭事件流。"""
         from .stream import StreamAccumulator
 
-        acc = StreamAccumulator()
+        acc = StreamAccumulator(model=model)
         events = acc.stream(
             self.achat_stream(messages, model=model, tools=tools, **kwargs),
             signal=signal,

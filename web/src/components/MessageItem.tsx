@@ -1,4 +1,4 @@
-import { Check, Copy } from "lucide-react";
+import { Check, Copy, GitBranch, RotateCcw } from "lucide-react";
 import React, { useState } from "react";
 import type { TimelineMessage } from "../types/protocol";
 import { MarkdownView } from "./MarkdownView";
@@ -8,10 +8,23 @@ import { ToolCallCard } from "./ToolCallCard";
 interface MessageItemProps {
   message: TimelineMessage;
   streaming: boolean;
+  highlighted?: boolean;
+  canModifySession?: boolean;
+  onFork?: (entryId: string) => void;
+  onRewind?: (entryId: string) => void;
 }
 
-export const MessageItem: React.FC<MessageItemProps> = ({ message, streaming }) => {
+export const MessageItem: React.FC<MessageItemProps> = ({
+  message,
+  streaming,
+  highlighted = false,
+  canModifySession = false,
+  onFork,
+  onRewind,
+}) => {
   const [copyStatus, setCopyStatus] = useState("");
+  const boundaryId = message.branch_entry_id ?? message.entry_id ?? null;
+
   async function copyReply() {
     try {
       await navigator.clipboard.writeText(message.content);
@@ -21,9 +34,48 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message, streaming }) 
     }
     window.setTimeout(() => setCopyStatus(""), 1800);
   }
+
+  const branchActions =
+    !streaming && canModifySession && boundaryId ? (
+      <div className="v04-msg-actions">
+        {message.can_branch && onFork && (
+          <button
+            type="button"
+            className="v04-msg-btn"
+            title="从此处创建独立会话分支（原分支保留，不改动磁盘文件）"
+            onClick={() => onFork(boundaryId)}
+          >
+            <GitBranch />
+            <span>分支</span>
+          </button>
+        )}
+        {onRewind && (
+          <button
+            type="button"
+            className="v04-msg-btn"
+            disabled={!message.can_rewind}
+            title={
+              message.before_compaction_floor
+                ? "此节点早于当前压缩下限，禁止回退"
+                : !message.can_rewind
+                  ? "当前位置工具调用未配对完成，不可回退"
+                  : "回退会话到此位置（预览影响，不改动磁盘文件）"
+            }
+            onClick={() => onRewind(boundaryId)}
+          >
+            <RotateCcw />
+            <span>回退</span>
+          </button>
+        )}
+      </div>
+    ) : null;
+
   if (message.role === "user") {
     return (
-      <div className="msg-row user">
+      <div
+        className={"msg-row user" + (highlighted ? " v04-msg-highlight" : "")}
+        data-entry-id={message.entry_id ?? message.id}
+      >
         <div className="msg-bubble">
           {message.content.length > 1000 ? (
             <details>
@@ -35,6 +87,7 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message, streaming }) 
           ) : (
             message.content
           )}
+          {branchActions}
         </div>
       </div>
     );
@@ -46,7 +99,10 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message, streaming }) 
   if (!streaming && !hasVisibleBody) return null;
 
   return (
-    <div className="msg-row assistant">
+    <div
+      className={"msg-row assistant" + (highlighted ? " v04-msg-highlight" : "")}
+      data-entry-id={message.entry_id ?? message.id}
+    >
       <div className="msg-bubble">
         <div className="msg-assistant-header">
           <img src="/mark.svg" alt="" width="23" height="23" />
@@ -72,12 +128,16 @@ export const MessageItem: React.FC<MessageItemProps> = ({ message, streaming }) 
             正在思考...
           </span>
         ) : null}
-        {message.content && !streaming && (
-          <button className="copy-reply" onClick={copyReply} aria-label="复制回复" title="复制回复">
-            {copyStatus === "已复制" ? <Check /> : <Copy />}
-            <span role="status">{copyStatus}</span>
-          </button>
-        )}
+
+        <div className="v04-msg-footer">
+          {message.content && !streaming && (
+            <button className="copy-reply" onClick={copyReply} aria-label="复制回复" title="复制回复">
+              {copyStatus === "已复制" ? <Check /> : <Copy />}
+              <span role="status">{copyStatus}</span>
+            </button>
+          )}
+          {branchActions}
+        </div>
       </div>
     </div>
   );

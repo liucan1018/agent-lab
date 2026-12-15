@@ -1,8 +1,4 @@
-"""subagent 机制：数据模型 + 仓储发现 + 清单格式化（对标 Claude Code 生态 agent 定义）。
-
-SubagentManager 为 Repository 形态（对标 SkillManager）：构造即发现 agents/*.md，
-按名索引，清单格式化进 system prompt。
-"""
+"""读取子代理定义，生成可供主模型选择的子代理清单。"""
 
 from __future__ import annotations
 
@@ -15,21 +11,20 @@ from core.skills import parse_frontmatter_raw
 
 @dataclass(frozen=True)
 class Subagent:
-    """一个子代理定义：name 来自 frontmatter（缺省文件名），description 供主模型
-    触发选择，content 是正文（= 子代理 system prompt，不收父 system prompt）。"""
+    """文件头提供名称和描述，正文作为子代理自己的系统提示。"""
 
     name: str
     description: str
     content: str
     file_path: Path
-    model: str | None = None  # 缺省 inherit = 继承父模型
+    model: str | None = None  # 未指定时沿用模型客户端的默认配置。
     effort: str | None = (
-        None  # v1 解析但不消费（SDK 无统一 effort 参数，端到端映射留 LLM 层演进）
+        None  # 暂时只解析此字段，模型客户端尚未统一推理强度参数。
     )
-    max_turns: int | None = None  # maxTurns（缺省继承父 max_turns）
-    tools: tuple[str, ...] | None = None  # 白名单；None=继承父全部
-    disallowed_tools: tuple[str, ...] = ()  # 黑名单
-    skills: tuple[str, ...] | None = None  # 子代理 skill 名（清单拼 system）
+    max_turns: int | None = None  # 未指定时继承父代理的轮次上限。
+    tools: tuple[str, ...] | None = None  # 未指定时不额外限制可继承的工具。
+    disallowed_tools: tuple[str, ...] = ()
+    skills: tuple[str, ...] | None = None  # 只将指定技能的清单加入系统提示。
 
 
 DEFAULT_SUBAGENT_SYSTEM = "You are a subagent. Complete the given task independently, then summarize your findings."
@@ -42,7 +37,7 @@ DEFAULT_SUBAGENT = Subagent(
 
 
 def _split_csv(value: object) -> tuple[str, ...] | None:
-    """frontmatter 字段解析：支持 YAML 列表、Python repr 字符串（如 "['read', 'grep']"）或 CSV 逗号分隔字符串。"""
+    """文件头中的列表字段兼容 YAML 列表、列表形式的字符串和逗号分隔的名称。"""
     if not value:
         return None
     if isinstance(value, (list, tuple, set)):
@@ -75,15 +70,14 @@ def _parse_max_turns(value: object) -> int | None:
 
 
 class SubagentManager:
-    """subagent 仓储：发现 agents/*.md + 按名索引 + 清单格式化。"""
+    """按名称索引子代理，后加载的同名定义覆盖先前定义。"""
 
     def __init__(
         self,
         dirs: Sequence[str | Path] | None = None,
         extra_dirs: Sequence[str | Path] | None = None,
     ):
-        """构造即发现：None → 探测 <cwd>/.agents/agents（不存在 → 空，静默）；
-        [] → 显式禁用；非空 → 只扫这些目录。extra_dirs 追加额外发现目录（如 Plugin 解构子代理目录）。"""
+        """默认扫描 .agents/agents，空列表禁用默认扫描。额外目录仍会加载。"""
         self.subagents: dict[str, Subagent] = {}
         if dirs is None:
             dirs = [Path.cwd() / ".agents" / "agents"]
@@ -94,7 +88,7 @@ class SubagentManager:
                 self._discover_dir(Path(root))
 
     def _discover_dir(self, root: Path) -> None:
-        """扫一层 *.md（不递归、不认子目录、跳过 README/隐藏文件）。同名后覆盖。"""
+        """仅扫描目录下的 Markdown 文件，跳过说明文件和隐藏文件。"""
         if not root.is_dir():
             return
         for child in sorted(root.iterdir()):
@@ -107,7 +101,7 @@ class SubagentManager:
                 self.subagents[sub.name] = sub
 
     def _load_one(self, path: Path) -> Subagent | None:
-        """读单文件 → Subagent；读失败/坏 YAML/缺 description → None（静默）。"""
+        """文件不可读或缺少描述时跳过该定义。"""
         try:
             text = path.read_text(encoding="utf-8-sig")
         except OSError:
@@ -149,7 +143,7 @@ class SubagentManager:
         return name in self.subagents
 
     def format_prompt(self) -> str:
-        """全部 agents → XML 清单块（名字 + description）；空 → 空串（进 system）。"""
+        """生成包含名称和描述的子代理清单，没有可用定义时返回空字符串。"""
         if not self.subagents:
             return ""
         parts = ["<available_agents>"]

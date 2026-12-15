@@ -1,4 +1,4 @@
-"""Web 后端服务层（REST 逻辑、SSE 序列化、时间线折叠与交互式异步审批）单元测试。"""
+"""验证会话管理、事件回放和异步工具审批。"""
 
 from __future__ import annotations
 
@@ -61,15 +61,14 @@ def test_web_service_stream_sessions_and_timeline(tmp_path: Path) -> None:
         assert "tool_end" in event_types
         assert "agent_end" in event_types
 
-        # 验证 SSE 格式化输出
         sse_frame = format_sse(events[0])
         assert sse_frame.startswith("event: agent_start\ndata: ")
         assert sse_frame.endswith("\n\n")
 
-        # 验证 Session 历史消息能正确折叠为前端时间线（包含 tool_calls 与结果配对）
+        # 工具结果合并到发起调用的助手消息中，因此时间线只有三条消息。
         history = svc.get_current_messages()
         assert history.session_id == health.session_id
-        assert len(history.messages) == 3  # user + assistant(tool_call) + assistant(final)
+        assert len(history.messages) == 3
         assert history.messages[0].role == "user"
         assert history.messages[1].role == "assistant"
         assert history.messages[1].reasoning == "Need to read demo.txt first."
@@ -79,7 +78,6 @@ def test_web_service_stream_sessions_and_timeline(tmp_path: Path) -> None:
         assert "hello" in (history.messages[1].tool_calls[0].result or "")
         assert history.messages[2].content == "The file contains hello."
 
-        # 验证新建会话、切换回旧会话、删除会话
         old_id = history.session_id
         new_res = await svc.new_session()
         assert new_res.session_id != old_id
@@ -96,7 +94,6 @@ def test_web_service_stream_sessions_and_timeline(tmp_path: Path) -> None:
         after_delete = await svc.delete_session(old_id)
         assert after_delete.session_id != old_id
 
-        # 验证运行时配置动态更新
         updated = await svc.update_config(ConfigUpdateRequest(approval="ask", max_turns=12))
         assert updated.approval == "ask"
         assert updated.max_turns == 12
@@ -106,7 +103,6 @@ def test_web_service_stream_sessions_and_timeline(tmp_path: Path) -> None:
 
 def test_web_service_interactive_approval_flow(tmp_path: Path) -> None:
     async def run() -> None:
-        # 场景 1：用户批准写文件
         svc_allow = _make_service(
             tmp_path,
             [
@@ -139,7 +135,6 @@ def test_web_service_interactive_approval_flow(tmp_path: Path) -> None:
         assert any(e["type"] == "approval_resolved" and e["data"]["approved"] is True for e in collected)
         assert (tmp_path / "created.txt").read_text(encoding="utf-8") == "approved!"
 
-        # 场景 2：用户拒绝写文件
         svc_deny = _make_service(
             tmp_path,
             [
@@ -205,7 +200,7 @@ def test_web_service_reconnect_and_concurrent_sessions(tmp_path: Path) -> None:
         svc = _make_service(
             tmp_path,
             [
-                # Session A turn 1: pauses for interactive approval
+                # 会话 A 的首轮请求在审批处暂停。
                 Response(
                     content="Writing report",
                     model="fake",
@@ -218,9 +213,9 @@ def test_web_service_reconnect_and_concurrent_sessions(tmp_path: Path) -> None:
                     ],
                     finish_reason="tool_calls",
                 ),
-                # Session B turn 1: completes concurrently while Session A is paused
+                # 等待审批时，会话 B 应能独立完成。
                 Response(content="Reply from session B.", model="fake", finish_reason="stop"),
-                # Session A turn 2: completes after approval is resolved
+                # 批准后会话 A 才发起第二轮请求。
                 Response(content="Session A finished.", model="fake", finish_reason="stop"),
             ],
             approval="ask",
@@ -228,7 +223,7 @@ def test_web_service_reconnect_and_concurrent_sessions(tmp_path: Path) -> None:
         await svc.initialize()
         sid_a = svc.active_session_id
 
-        # 1. 启动 Session A，收到 approval_required 后主动断开首个订阅（模拟刷新页面）
+        # 收到审批请求后主动断开订阅，模拟浏览器刷新。
         stream_a = svc.stream_chat("Write a.txt", session_id=sid_a)
         seen_before_disconnect: list[dict] = []
         approval_id = ""
@@ -240,13 +235,12 @@ def test_web_service_reconnect_and_concurrent_sessions(tmp_path: Path) -> None:
         await stream_a.aclose()
         last_seq = seen_before_disconnect[-1]["seq"]
 
-        # 断开 SSE 后，Session A 仍在后台运行且审批保持挂起
         assert approval_id
         assert svc.is_session_running(sid_a) is True
         pending = svc.list_pending_approvals(sid_a)
         assert len(pending) == 1 and pending[0].approval_id == approval_id
 
-        # 验证 /messages 返回的 event_seq 对齐到最后一条已落盘的 message_end（跳过已落盘事件，保留在途 tool_start/approval_required）
+        # 快照游标只覆盖已落盘的消息，重连时还需回放工具启动和待审批事件。
         snapshot_a = svc.get_session_messages(sid_a)
         assert snapshot_a.event_seq > 0
         assert snapshot_a.event_seq < last_seq
@@ -257,7 +251,7 @@ def test_web_service_reconnect_and_concurrent_sessions(tmp_path: Path) -> None:
         assert any(ev["type"] == "tool_start" for ev in replayed_after_watermark)
         assert any(ev["type"] == "approval_required" for ev in replayed_after_watermark)
 
-        # 2. 切到新建的 Session B 并行执行，不会因 Session A 运行而被阻断
+        # 会话 A 暂停期间切换到会话 B。
         session_b = await svc.new_session()
         sid_b = session_b.session_id
         assert sid_b != sid_a
@@ -269,7 +263,7 @@ def test_web_service_reconnect_and_concurrent_sessions(tmp_path: Path) -> None:
         assert sid_a in svc.health().running_sessions
         assert any(s.id == sid_a and s.is_running for s in svc.list_sessions())
 
-        # 3. 重连回 Session A（携带 after_seq 增量续传），提交审批并收完剩余事件
+        # 按先前游标重连会话 A，再提交审批。
         reconnected_events: list[dict] = []
 
         async def _consume_reconnected() -> None:
@@ -310,11 +304,9 @@ def test_web_server_auth_token_events_endpoint_and_spa_guard(tmp_path: Path) -> 
     app = create_app(service=svc, static_dir=static_dir, auth_token="dev-secret")
 
     with TestClient(app) as client:
-        # 1. 未带 Token 访问 /api/* 返回 401
         assert client.get("/api/health").status_code == 401
         assert client.get("/api/health", headers={"Authorization": "Bearer wrong"}).status_code == 401
 
-        # 2. 携带 Bearer 或 X-API-Token 放行
         ok_res = client.get("/api/health", headers={"Authorization": "Bearer dev-secret"})
         assert ok_res.status_code == 200
         sid = ok_res.json()["session_id"]
@@ -323,7 +315,6 @@ def test_web_server_auth_token_events_endpoint_and_spa_guard(tmp_path: Path) -> 
         assert ok_alt.status_code == 200
         assert ok_alt.json() == []
 
-        # 3. 发起对话后可通过 /api/sessions/{sid}/events 回放事件
         stream_res = client.post(
             "/api/chat/stream",
             json={"message": "hello", "session_id": sid},
@@ -340,7 +331,7 @@ def test_web_server_auth_token_events_endpoint_and_spa_guard(tmp_path: Path) -> 
         assert replay_res.status_code == 200
         assert "event: agent_end" in replay_res.text
 
-        # 4. SPA 路径穿越不能读取 static_dir 之外的文件
+        # 静态资源回退路由同样不能读取目录以外的文件。
         spa_res = client.get("/../secret.txt")
         assert spa_res.status_code == 200
         assert "top-secret" not in spa_res.text
@@ -360,34 +351,31 @@ def test_web_service_lazy_session_and_empty_list_after_delete(tmp_path: Path) ->
         )
         await svc.initialize()
 
-        # 初始无历史会话，不产生空会话文件
+        # 草稿只有在发送首条消息时才应创建会话文件。
         assert svc.health().session_id is None
         assert svc.list_sessions() == []
         assert len(svc.list_tools()) >= 6
         assert svc.get_current_messages().session_id is None
 
-        # 发送首条消息时延迟创建并落盘会话
         events = [ev async for ev in svc.stream_chat("hello")]
         assert any(ev["type"] == "agent_end" for ev in events)
         first_sid = svc.health().session_id
         assert first_sid is not None
         assert len(svc.list_sessions()) == 1
 
-        # 删除当前唯一会话后允许列表为空，不再自动新建空会话
+        # 删除唯一会话后保持空列表，直到下一次发送。
         after_del = await svc.delete_session(first_sid)
         assert after_del.session_id is None
         assert after_del.messages == []
         assert svc.health().session_id is None
         assert svc.list_sessions() == []
 
-        # 再次发消息自动创建新会话
         events2 = [ev async for ev in svc.stream_chat("hello again")]
         assert any(ev["type"] == "agent_end" for ev in events2)
         second_sid = svc.health().session_id
         assert second_sid is not None and second_sid != first_sid
         assert len(svc.list_sessions()) == 1
 
-        # 重命名会话并持久化到列表，清空名称恢复默认
         renamed = await svc.rename_session(second_sid, "  重构登录模块  ")
         assert renamed.name == "重构登录模块"
         assert svc.list_sessions()[0].name == "重构登录模块"
@@ -395,5 +383,42 @@ def test_web_service_lazy_session_and_empty_list_after_delete(tmp_path: Path) ->
         cleared = await svc.rename_session(second_sid, "   ")
         assert cleared.name is None
         assert svc.list_sessions()[0].name is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_queue_during_manual_compaction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail: bool) -> None:
+    async def run() -> None:
+        svc = _make_service(tmp_path, [Response(content="done", model="fake", finish_reason="stop")])
+        await svc.initialize()
+        await svc.new_session()
+        rt = svc._get_active_runtime()
+        assert rt is not None
+        sid = rt.session_id
+
+        async def compact(instructions=None):
+            await svc.enqueue_task(sid, "follow up")
+            assert not rt.running and len(rt.task_queue) == 1
+            if fail:
+                raise RuntimeError("compact failed")
+
+        monkeypatch.setattr(rt.agent, "compact", compact)
+        try:
+            if fail:
+                with pytest.raises(RuntimeError, match="compact failed"):
+                    await svc.compact_session(session_id=sid)
+                assert svc.get_queue(sid)["paused"] and len(rt.task_queue) == 1
+                assert rt.queue_dispatch_task is None
+            else:
+                await svc.compact_session(session_id=sid)
+                assert rt.queue_dispatch_task is not None
+                await rt.queue_dispatch_task
+                if rt.run_task is not None:
+                    await rt.run_task
+                assert rt.last_task_id and not rt.task_queue
+            assert sid not in svc.compacting
+        finally:
+            await svc.aclose()
 
     asyncio.run(run())

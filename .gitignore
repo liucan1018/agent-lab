@@ -1,4 +1,4 @@
-# Python-generated files
+# Python 生成的文件
 __pycache__/
 *.py[oc]
 build/
@@ -6,10 +6,10 @@ dist/
 wheels/
 *.egg-info
 
-# Virtual environments
+# 虚拟环境
 .venv
 
-# Local Agent Lab state
+# 本地运行状态
 .agent-lab/
 .my_agent_core/
 
@@ -17,6 +17,6 @@ wheels/
 .env.*
 !.env.example
 
-# Web frontend
+# 前端依赖和构建产物
 web/node_modules/
 web/dist/

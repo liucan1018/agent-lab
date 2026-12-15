@@ -3,6 +3,8 @@
 @import "./chat.css";
 @import "./panels.css";
 @import "./setup.css";
+@import "./workbench-v03.css";
+@import "./workbench-v04.css";
 
 * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
 body {

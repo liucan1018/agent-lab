@@ -1,4 +1,4 @@
-"""内置工具：task（subagent 委派）工厂。"""
+"""将子代理委派封装为内置的 task 工具。"""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 
 def make_task_tool(manager: SubagentManager, parent: Agent) -> Tool:
-    """产出内置 `task` 委派工具（工具桥：调 SubagentTaskManager.start_task → 转字符串）。"""
+    """等待子代理结束，返回任务摘要或失败原因。"""
     task_manager = SubagentTaskManager(manager, parent)
 
     async def task(prompt: str, agent_type: str = "default", signal: Any = None) -> str:
@@ -27,4 +27,4 @@ def make_task_tool(manager: SubagentManager, parent: Agent) -> Tool:
             return str(t.result) if t.result is not None else "(no summary)"
         return str(t.error) if t.error is not None else "(no summary)"
 
-    return Tool(func=task, name="task", is_parallel_safe=False)
+    return Tool(func=task, name="task", is_parallel_safe=False, delegates=True)

@@ -23,7 +23,7 @@ def _deepseek_message_to_wire(message: Message) -> dict[str, Any]:
         result["role"] = "system"
 
     if message.role == "assistant":
-        # DeepSeek expects a refusal in assistant history to be plain text.
+        # DeepSeek 要求将历史拒答内容合并到助手正文中。
         refusal = result.pop("refusal", None)
         if refusal:
             result["content"] = f"{result['content']}\n{refusal}" if result["content"] else refusal
@@ -36,7 +36,7 @@ def _deepseek_message_to_wire(message: Message) -> dict[str, Any]:
 
 
 class DeepSeekProvider(OpenAIProvider):
-    """DeepSeek 适配器；客户端生命周期与 OpenAIProvider 相同。
+    """DeepSeek 适配器沿用 OpenAIProvider 的客户端生命周期。
 
     API 密钥依次使用 Config.api_key、运行时凭据、可选本地库和 DEEPSEEK_API_KEY。
     显式指定 Config.base_url 可用于代理或 DeepSeek 的 beta 端点。

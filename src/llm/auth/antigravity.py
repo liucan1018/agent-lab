@@ -124,7 +124,7 @@ class AntigravityAuthResolver:
 
         if path is None:
             return _from_oauth(refresh_google_token(_to_oauth(credentials)), path, provider=credentials.provider)
-        # Lock external file while refreshing to avoid using a rotated token twice.
+        # 刷新时锁定外部凭据文件，避免并发请求重复使用已轮换的令牌。
         with FileLock(str(path.with_name(path.name + ".lock")), timeout=30):
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))

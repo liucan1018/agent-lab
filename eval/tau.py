@@ -130,7 +130,7 @@ class RetailEpisode:
             invoke,
             name=name,
             description=function["description"],
-            # Retail tools have fixed Python keyword signatures.
+            # 零售场景的工具只接受函数签名中声明的关键字参数。
             raw_schema={"additionalProperties": False, **parameters},
         )
 
@@ -159,7 +159,7 @@ class RetailBenchmark:
 
     def model_user(self, client: Provider, model: str, usage: UsageTotals) -> Any:
         class User(self.user_type):
-            # The upstream constructor generates a message before a task is assigned.
+            # 上游构造函数会在分配任务前生成一条消息。
             def __init__(self):
                 self.messages = []
 

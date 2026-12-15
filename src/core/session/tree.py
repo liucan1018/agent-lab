@@ -1,8 +1,4 @@
-"""Pure in-memory DAG tree algorithms for session entries.
-
-Provides entry mapping indexing with duplicate ID protection, cycle detection,
-and path extraction from root to leaf, operating with zero I/O side-effects.
-"""
+"""在内存中建立会话索引、检查循环引用并提取分支路径。"""
 
 from __future__ import annotations
 
@@ -12,11 +8,11 @@ from .entries import SessionEntry
 
 
 class SessionTreeError(ValueError):
-    """Raised when an illegal operation or cycle occurs in the session DAG tree."""
+    """会话树存在重复标识、缺失节点或循环引用。"""
 
 
 def entries_by_id(entries: Sequence[SessionEntry]) -> dict[str, SessionEntry]:
-    """建立 entry_id 到 SessionEntry 的索引字典。遇到重复 ID 抛出 SessionTreeError。"""
+    """按条目 ID 建立索引，遇到重复 ID 时抛出 SessionTreeError。"""
     by_id: dict[str, SessionEntry] = {}
     for entry in entries:
         if entry.id in by_id:
@@ -29,10 +25,7 @@ def path_to_entry(
     entries: Sequence[SessionEntry] | Mapping[str, SessionEntry],
     leaf_id: str,
 ) -> list[SessionEntry]:
-    """从根节点回溯到 leaf_id 的有序路径条目列表（根节点在前，叶节点在后）。
-
-    遇到缺失父节点报错，遇到循环引用抛出带 'Cycle detected' 的 SessionTreeError。
-    """
+    """从叶节点沿父指针回溯，按根到叶的顺序返回路径。节点缺失或成环时抛出 SessionTreeError。"""
     if isinstance(entries, Mapping):
         by_id = entries
     else:

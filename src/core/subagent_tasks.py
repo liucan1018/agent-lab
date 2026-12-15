@@ -1,8 +1,4 @@
-"""subagent 委派的任务生命周期：SubagentTask 模型 + SubagentTaskStatus + SubagentTaskManager。
-
-委派逻辑（_filter_tools/_system_for）从 subagents.py 移入；make_task_tool 位于
-tools/builtin/task.py（工具桥，真实逻辑在 SubagentTaskManager）。
-"""
+"""管理子代理任务的独立会话、工具权限和运行状态。"""
 
 from __future__ import annotations
 
@@ -22,8 +18,6 @@ if TYPE_CHECKING:
 
 
 class SubagentTaskStatus(StrEnum):
-    """子代理委派任务三态。"""
-
     RUNNING = "running"
     COMPLETED = "completed"
     ERROR = "error"
@@ -31,7 +25,7 @@ class SubagentTaskStatus(StrEnum):
 
 @dataclass
 class SubagentTask:
-    """一次子代理委派执行句柄：有 id/状态/结果，可查询。"""
+    """保存委派任务的标识、执行状态和最终结果。"""
 
     id: str
     status: SubagentTaskStatus
@@ -39,13 +33,11 @@ class SubagentTask:
     error: str | None = None
 
     def set_result(self, result: str) -> None:
-        """标记成功。"""
         self.result = result
         self.error = None
         self.status = SubagentTaskStatus.COMPLETED
 
     def set_error(self, error: str) -> None:
-        """标记失败。"""
         self.error = error
         self.result = None
         self.status = SubagentTaskStatus.ERROR
@@ -56,7 +48,7 @@ def _system_for(
     parent: Agent,
     tools: Sequence[Tool] | None = None,
 ) -> str:
-    """子代理 system = 正文 + <tools> (过滤后) + <rules> (过滤后) + （若有 skills）子集清单；不收父 system prompt（Claude 官方语义）。"""
+    """子代理使用自己的系统提示，只附加筛选后的工具、规则和技能清单。"""
     parts = [sub.content]
     if tools:
         from core.tools.prompt import format_rules_section, format_tools_section
@@ -73,7 +65,7 @@ def _system_for(
 def _filter_tools(
     parent: Agent, sub: Subagent
 ) -> list[Tool]:  # pyright: ignore[reportUndefinedVariable]
-    """父工具集按白/黑名单过滤；task、memory 与 task_* 永不出现（防递归与隔离）。"""
+    """先排除 task、memory 和 todo，防止递归委派或修改父代理状态，再应用子代理的工具限制。"""
     builtins = (
         "task",
         "memory",
@@ -89,18 +81,18 @@ def _filter_tools(
 
 
 class SubagentTaskManager:
-    """子代理委派任务的生命周期管理器（对标 OpenHands TaskManager）。"""
+    """跟踪运行中的子代理，按任务 ID 转发补充要求和追问。"""
 
     def __init__(self, manager: SubagentManager, parent: Agent) -> None:
-        self._manager = manager  # 查 agent 定义
-        self._parent = parent  # 供 llm/工具集/skill_manager
+        self._manager = manager
+        self._parent = parent
         self._counter = 0
         self._active_agents: dict[str, Agent] = (
             {}
-        )  # 追踪运行中的子代理实例 (task_id -> Agent)
+        )
 
     def steer_task(self, task_id: str, message: str) -> bool:
-        """向指定运行中的子代理发送 Steer 转向指令。"""
+        """向正在运行的子代理发送转向消息。"""
         agent = self._active_agents.get(task_id)
         if agent is not None:
             agent.steer(message)
@@ -108,7 +100,7 @@ class SubagentTaskManager:
         return False
 
     def follow_up_task(self, task_id: str, message: str) -> bool:
-        """向指定运行中的子代理发送 Follow-up 追问指令。"""
+        """为正在运行的子代理排队追加追问。"""
         agent = self._active_agents.get(task_id)
         if agent is not None:
             agent.follow_up(message)
@@ -118,7 +110,7 @@ class SubagentTaskManager:
     async def start_task(
         self, prompt: str, subagent_type: str = "default", *, signal: Any | None = None
     ) -> SubagentTask:
-        """异步：建 SubagentTask(RUNNING) → spawn → run → 更新状态 → 返回。"""
+        """创建委派任务，等待子代理执行并记录结果。"""
         task = self._create_task(subagent_type)
         try:
             task.set_result(await self._run(prompt, subagent_type, task.id, signal=signal))
@@ -135,8 +127,8 @@ class SubagentTaskManager:
     async def _run(
         self, prompt: str, subagent_type: str, task_id: str, *, signal: Any | None = None
     ) -> str:
-        """查定义 → 建独立 session → 过滤工具 → spawn 子 Agent → run → 返回最终文本。"""
-        from core.agent import Agent  # 延迟 import 避循环
+        """为子代理创建独立会话，保留父会话 ID 以便追溯。"""
+        from core.agent import Agent
         from core.ecosystem import AgentEcosystem
 
         sub = self._manager.get(subagent_type)
@@ -159,9 +151,11 @@ class SubagentTaskManager:
         )
         child_session.save()
         child_tools = _filter_tools(self._parent, sub)
+        # 会话彼此独立，但子代理仍需遵守父代理的工具审批规则和工作区锁。
         inherited_hooks = self._parent.hooks.iter_hooks((ToolCallHook, ToolResultHook))
         child = Agent(
             llm=self._parent.llm,
+            lock_manager=self._parent.registry.lock_manager,
             tools=child_tools,
             session=child_session,
             system_prompt=_system_for(sub, self._parent, tools=child_tools),
@@ -169,7 +163,7 @@ class SubagentTaskManager:
             hooks=inherited_hooks,
             retry_policy=self._parent.retry_policy,
             max_turns=sub.max_turns if sub.max_turns is not None else self._parent.max_turns,
-            ecosystem=AgentEcosystem.empty(),  # 隔离：子代理不探测技能/子代理/记忆/看板/插件
+            ecosystem=AgentEcosystem.empty(),  # 禁用自动发现，避免重新引入已过滤的工具。
         )
         self._active_agents[task_id] = child
         if signal is not None:

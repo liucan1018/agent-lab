@@ -1,10 +1,4 @@
-"""extension 机制 —— 外部扩展加载（事件订阅 + 工具注册 + 命令）。
-
-ExtensionAPI 是传给 extension 的能力面（on / tool / command 三件套）；
-ExtensionManager 是 Repository（发现 / 加载 / 命令调度），对标 SkillManager /
-SubagentManager。加载协议：扩展文件定义 `def extension(api)`（或 default /
-第一个形参名含 api 的函数），由 importlib 动态加载。
-"""
+"""从显式指定的目录加载 Python 扩展，允许扩展订阅事件、注册工具和命令。"""
 
 from __future__ import annotations
 
@@ -30,7 +24,7 @@ CommandHandler = Callable[..., Any]
 
 
 class ExtensionAPI:
-    """暴露给 extension 的能力面：事件订阅 + 工具注册 + 命令。"""
+    """传给扩展入口的注册接口。"""
 
     def __init__(self, agent: Agent) -> None:
         self.agent = agent
@@ -42,8 +36,6 @@ class ExtensionAPI:
         self._disposers: list[Callable[[], Any]] = []
         self._pending_events: list[Event] = []
 
-    # ── 事件订阅 / Hook 拦截注册（支持 @api.on 作装饰器）────────
-
     @overload
     def on(
         self, target: type, handler: None = None
@@ -53,11 +45,9 @@ class ExtensionAPI:
     def on(self, target: type, handler: Callable[..., Any]) -> None: ...
 
     def on(self, target: type, handler: Callable[..., Any] | None = None) -> Any:
-        """注册只读事件订阅（Event 监听）或双向 Hook 拦截点回调（Hook 拦截干预）。
+        """注册签名为 (payload, api) 的回调，也可用作装饰器。
 
-        handler 签名统一为 (payload, api)。
-        - 若 target 是 Event 子类：注册至 agent.subscribe() 作为只读通知，忽略返回值；
-        - 否则：注册至 agent.hooks.register()，可返回 HookResult 进行干预。
+        事件订阅忽略返回值，钩子回调可以返回 HookResult 干预执行。
         """
 
         def _register(h: Callable[..., Any]) -> Callable[..., Any]:
@@ -91,17 +81,15 @@ class ExtensionAPI:
             return None
         return _register
 
-    # ── 工具注册（复用 @tool）────────────────────────────────────────
-
     def register_tool(self, tool: Tool) -> None:
-        """注册工具 → agent.registry，并入队 ToolsChanged 事件通知。"""
+        """注册工具并将变更通知加入队列。"""
         self.agent.registry.register(tool)
         if tool.name not in self._registered_tools:
             self._registered_tools.append(tool.name)
         self._pending_events.append(ToolsChanged(action="registered", name=tool.name))
 
     def unregister_tool(self, name: str) -> None:
-        """注销工具 → agent.registry，并入队 ToolsChanged 事件通知。"""
+        """注销工具并将变更通知加入队列。"""
         self.agent.registry.unregister(name)
         if name in self._registered_tools:
             self._registered_tools.remove(name)
@@ -119,7 +107,7 @@ class ExtensionAPI:
             await self.agent._notify(ev)
 
     def tool(self, **kwargs: Any):
-        """@api.tool(description=...) 装饰器：@tool 包装 + register_tool。"""
+        """将函数包装为工具并注册到当前代理。"""
 
         def decorator(func) -> Tool:
             t = _tool(**kwargs)(func)
@@ -128,18 +116,14 @@ class ExtensionAPI:
 
         return decorator
 
-    # ── 命令（注册 + 存表，调度在 ExtensionManager）────────────────────
-
     def register_command(
         self, name: str, handler: CommandHandler, description: str = ""
     ) -> None:
-        """注册命令（name 不含 /）。"""
+        """注册命令，名称不含开头的斜杠。"""
         self._commands[name] = handler
         self._descriptions[name] = description
 
     def command(self, name: str, description: str = ""):
-        """@api.command("now") 装饰器。"""
-
         def decorator(func: CommandHandler) -> CommandHandler:
             self.register_command(name, func, description)
             return func
@@ -147,12 +131,12 @@ class ExtensionAPI:
         return decorator
 
     def get_commands(self) -> dict[str, CommandHandler]:
-        """已注册命令的拷贝（name → handler）。"""
+        """返回命令名与处理函数映射的副本。"""
         return self._commands.copy()
 
 
 class ExtensionManager:
-    """扩展管理器（Repository）：发现 / 加载 / 命令调度。"""
+    """管理扩展的发现、加载、卸载和命令分发。"""
 
     def __init__(
         self, agent: Agent, extension_dirs: Sequence[str | Path] | None = None
@@ -164,15 +148,14 @@ class ExtensionManager:
         self._dirs = [Path(directory) for directory in extension_dirs or ()]
 
     def discover(self, directory: Path | str) -> list[Path]:
-        """扫目录下 **/*.py（递归），跳过 _ 开头私有文件；目录不存在 → []。"""
+        """递归查找 Python 文件，跳过文件名以下划线开头的私有模块。"""
         directory = Path(directory)
         if not directory.exists():
             return []
         return [p for p in directory.glob("**/*.py") if not p.name.startswith("_")]
 
     async def load_extension(self, path: Path | str) -> None:
-        """importlib 动态加载 .py；找 extension → default → 第一个形参名含 api 的函数；
-        找不到 → ValueError；找到则 extension_func(self.api) 执行并登记。支持 async/sync 扩展。"""
+        """依次查找 extension、default 或首个形参名包含 api 的函数，支持同步与异步入口。"""
         path = Path(path)
         if not path.exists():
             raise FileNotFoundError(f"Extension not found: {path}")
@@ -249,7 +232,7 @@ class ExtensionManager:
         self.extensions.clear()
 
     async def load(self) -> None:
-        """遍历 self._dirs 逐个 load_extension；单个失败仅记录告警不抛（隔离坏扩展）。"""
+        """逐个加载扩展，单个扩展失败时记录警告并继续。"""
         for directory in self._dirs:
             for path in self.discover(directory):
                 try:
@@ -258,7 +241,7 @@ class ExtensionManager:
                     logger.warning("Failed to load extension %s: %s", path, exc, exc_info=True)
 
     def handle_command(self, command: str, args: str | None = None) -> Any:
-        """查表调用同步命令（未知命令 ValueError；0 参直接调，>0 参传 args）。"""
+        """同步执行命令。有形参的处理函数接收命令参数，未知命令抛出 ValueError。"""
         commands = self.api.get_commands()
         if command not in commands:
             raise ValueError(f"Unknown command: /{command}")

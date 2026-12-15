@@ -1,4 +1,4 @@
-"""Agent 双层主循环（微观 ReAct + Steer / 宏观 Follow-up）与截断续写保护。"""
+"""内层循环处理工具调用、续写和转向消息，外层循环接收排队的追问。"""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from core.events import (
 )
 from core.hooks import BeforeModelCallHook, HookResult, ToolCallHook, ToolResultHook
 from core.registry import ToolRegistry
+from core.scheduler.model_plan import model_schemas
 from core.retry import AutoRetryPolicy
 from core.tool_history import _INTERRUPTED_TOOL_RESULT, clean_provider_context
 from core.types import ContextManagerProtocol, LLMProtocol
@@ -138,6 +139,7 @@ async def run_agent_loop(
 
             yield TurnStart(iteration)
 
+            # 只压缩和修复本轮请求视图，完整历史仍用于会话恢复。
             view = (
                 await context_manager.prepare(messages) if context_manager else messages
             )
@@ -174,7 +176,7 @@ async def run_agent_loop(
             async for ev in _assistant_turn(
                 llm=llm,
                 view=view,
-                tool_schemas=registry.get_schemas(),
+                tool_schemas=model_schemas(registry),
                 model=model,
                 signal=signal,
                 context_manager=context_manager,
@@ -199,6 +201,7 @@ async def run_agent_loop(
             outcome = metadata.get("stop_reason")
             calls = metadata.get("tool_calls") or []
             is_truncated = outcome == TurnOutcome.LENGTH.value
+            # 即使已有参数，也只有完整回复的终态为 tool_calls 时才能执行工具。
             is_tool_turn = outcome == TurnOutcome.TOOL_CALLS.value
 
             stop_reason = None
@@ -218,6 +221,7 @@ async def run_agent_loop(
                     if stop_reason == "cancelled"
                     else f"Tool execution blocked by model outcome: {outcome or 'missing'}"
                 )
+                # 异常结束也要为每个调用补齐同 ID 的结果，后续请求才能回放这段历史。
                 synth_tools = _synthesize_interrupted_tool_calls(calls, reason=tool_reason)
                 for s in synth_tools:
                     messages.append(s)
@@ -294,6 +298,7 @@ async def run_agent_loop(
                 )
                 return
 
+            # 等本轮工具结果全部写入后再接收转向消息，避免拆散调用和结果。
             if iteration < max_turns and get_steering_messages is not None:
                 steer_msgs = get_steering_messages()
                 if steer_msgs:

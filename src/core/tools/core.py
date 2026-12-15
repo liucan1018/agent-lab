@@ -1,4 +1,4 @@
-"""工具声明与分发 —— 核心模型与装饰器（Pydantic 驱动）。"""
+"""根据函数签名或显式参数模型声明工具，统一校验参数和处理执行结果。"""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from contextvars import copy_context
 from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import partial
+from pathlib import Path
 from threading import Event, Lock
 from typing import Any, get_type_hints, overload
 
@@ -20,7 +21,7 @@ from referencing import Registry
 
 from llm.models import ContentBlock
 
-DEFAULT_TOOL_MAX_BYTES = 50 * 1024  # 51,200 bytes (50KB)
+DEFAULT_TOOL_MAX_BYTES = 50 * 1024
 DEFAULT_TOOL_MAX_LINES = 2000
 _CONTENT_BLOCKS = TypeAdapter(list[ContentBlock])
 _SCHEMA_REGISTRY = Registry()
@@ -76,7 +77,7 @@ def truncate_tool_output(
 
 @dataclass
 class ToolResult:
-    """工具执行结果：成功/失败 + 数据或错误消息 + 结构化元数据。"""
+    """保存工具输出或错误信息，以及调用方所需的执行状态。"""
 
     ok: bool
     data: Any = None
@@ -85,7 +86,7 @@ class ToolResult:
     terminate: bool = False
 
     def serialize(self) -> Any:
-        """转成写入 messages 的内容。多模态内容块列表完整保留，普通文本执行 50KB/2000行 截断。"""
+        """生成写入历史的消息内容。多模态内容块原样保留，文本按字节数和行数截断。"""
         if not self.ok:
             raw = self.error or "Unknown error"
             return truncate_tool_output(str(raw))
@@ -125,7 +126,7 @@ def _discard_worker_result(worker: asyncio.Future[Any]) -> None:
 
 
 class Tool:
-    """一个可被模型调用的工具：函数本体 + 参数模型/原始Schema + 协议转换 + 超时与并发配置。"""
+    """将可调用对象、参数校验规则和执行限制封装为模型可调用的工具。"""
 
     func: Callable[..., Any]
     name: str
@@ -151,10 +152,13 @@ class Tool:
         raw_schema: dict[str, Any] | None = None,
         timeout: float | None = None,
         is_parallel_safe: bool = False,
+        file_resource: Callable[[dict[str, Any]], Path | None] | None = None,
+        delegates: bool = False,
         is_mcp: bool = False,
     ):
         self.func = func
         self.name = name or func.__name__
+        # 未显式指定描述时，函数文档字符串会进入发送给模型的工具定义。
         self.description = description or (inspect.getdoc(func) or "")
         self.prompt_snippet = (
             prompt_snippet
@@ -167,6 +171,8 @@ class Tool:
             validator_for(self.raw_schema).check_schema(self.raw_schema)
         self.timeout = timeout
         self.is_parallel_safe = is_parallel_safe
+        self.file_resource = file_resource
+        self.delegates = delegates
         self.is_mcp = is_mcp
         self.is_async = inspect.iscoroutinefunction(func)
         sig = inspect.signature(func)
@@ -181,12 +187,13 @@ class Tool:
             None if raw_schema is not None else self._create_params_model(func)
         )
         self._serial_guard = Lock()
+        self._unfinished_readers: set[Future[None]] = set()
         self._serial_call: Future[None] | None = None
         self._unfinished_worker: Future[None] | None = None
 
     @staticmethod
     def _extract_summary(desc: str) -> str:
-        """从 description 中安全提取第一句作为 prompt_snippet 极简概要。"""
+        """从工具描述中提取首句，作为系统提示中的简短说明。"""
         if not desc:
             return ""
         line = desc.strip().split("\n")[0].strip()
@@ -199,7 +206,7 @@ class Tool:
         return line
 
     def _create_params_model(self, func: Callable[..., Any]) -> type[BaseModel]:
-        """从函数签名动态建模（pydantic create_model）。"""
+        """根据函数签名构建 Pydantic 参数模型。"""
         hints = get_type_hints(func, include_extras=True)
         fields: dict[str, Any] = {}
         for param_name, param in inspect.signature(func).parameters.items():
@@ -223,17 +230,17 @@ class Tool:
         try:
             model = create_model(
                 f"{func.__name__}_Args",
-                __config__=ConfigDict(extra="forbid"),  # 多余参数 → 校验错误
+                __config__=ConfigDict(extra="forbid"),
                 **fields,
             )
             return model
-        except Exception as exc:  # 无法建模的类型 → 装饰时明确失败
+        except Exception as exc:
             raise TypeError(
                 f"tool '{func.__name__}': cannot build parameter schema: {exc}"
             ) from exc
 
     def to_openai_schema(self) -> dict[str, Any]:
-        """生成 OpenAI tools 参数。"""
+        """生成符合 OpenAI 工具协议的定义。"""
         if self.raw_schema is not None:
             params = deepcopy(self.raw_schema)
         elif self.params_model is not None:
@@ -279,6 +286,12 @@ class Tool:
         worker = self._unfinished_worker
         return worker is not None and not worker.done()
 
+    @property
+    def has_unfinished_reader(self) -> bool:
+        with self._serial_guard:
+            self._unfinished_readers = {f for f in self._unfinished_readers if not f.done()}
+            return bool(self._unfinished_readers)
+
     async def _reserve_serial_call(self) -> Future[None]:
         # 工具实例可由不同事件循环复用，完成通知不能绑定在某个循环上。
         while True:
@@ -290,9 +303,10 @@ class Tool:
             await asyncio.shield(asyncio.wrap_future(active))
 
     async def _invoke(
-        self, call: Callable[[], Any], stopped: Event, worker_state: Future[None] | None
+        self, call: Callable[[], Any], stopped: Event, worker_state: Future[None] | None,
+        file_locked: bool,
     ) -> Any:
-        serial_call = None if self.is_parallel_safe else await self._reserve_serial_call()
+        serial_call = None if self.is_parallel_safe or file_locked else await self._reserve_serial_call()
         try:
             if worker_state is None:
                 value = call()
@@ -314,6 +328,9 @@ class Tool:
                     stopped.set()
                     worker_state.cancel()  # 仍在线程池排队的调用可以直接撤销
                     worker.add_done_callback(_discard_worker_result)
+                    if self.is_parallel_safe and worker_state.running():
+                        with self._serial_guard:
+                            self._unfinished_readers.add(worker_state)
                     if serial_call is not None and worker_state.running():
                         self._unfinished_worker = worker_state
                         # 工作线程实际退出时唤醒等待者，即使原事件循环已经关闭。
@@ -333,6 +350,9 @@ class Tool:
         signal: Any | None = None,
         on_update: Callable[[Any], None] | None = None,
         tool_call_id: str | None = None,
+        *,
+        file_locked: bool = False,
+        on_detach: Callable[[Future[None]], None] | None = None,
     ) -> ToolResult:
         """运行工具并包装普通异常。调用方对 asyncio 任务本身的取消继续传播。
 
@@ -375,7 +395,7 @@ class Tool:
             timeout = self.timeout if self.timeout is not None and self.timeout > 0 else None
             deadline = loop.time() + timeout if timeout is not None else None
             worker_state = None if self.is_async else Future[None]()
-            task = asyncio.create_task(self._invoke(call, stopped, worker_state))
+            task = asyncio.create_task(self._invoke(call, stopped, worker_state, file_locked))
             while True:
                 wait = max(0.0, deadline - loop.time()) if deadline is not None else None
                 if signal is not None:
@@ -392,7 +412,7 @@ class Tool:
                 if deadline is not None and loop.time() >= deadline:
                     interruption = f"Tool '{self.name}' timed out after {timeout}s"
                     break
-        except Exception as exc:  # 工具错误 → 消息，喂回模型
+        except Exception as exc:
             return ToolResult(
                 ok=False, error=f"Error executing tool '{self.name}': {exc}"
             )
@@ -402,6 +422,8 @@ class Tool:
                 if not task.done():
                     task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+                if on_detach and worker_state is not None and worker_state.running():
+                    on_detach(worker_state)
 
         if worker_state is not None and worker_state.running():
             return ToolResult(
@@ -412,7 +434,7 @@ class Tool:
         return ToolResult(ok=False, error=interruption)
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        """直接调用工具函数本体。"""
+        """直接调用原函数，跳过工具执行层的校验和超时处理。"""
         return self.func(*args, **kwargs)
 
 
@@ -428,6 +450,7 @@ def tool(
     raw_schema: dict[str, Any] | None = None,
     timeout: float | None = None,
     is_parallel_safe: bool = False,
+    file_resource: Callable[[dict[str, Any]], Path | None] | None = None,
 ) -> Tool: ...
 
 
@@ -443,6 +466,7 @@ def tool(
     raw_schema: dict[str, Any] | None = None,
     timeout: float | None = None,
     is_parallel_safe: bool = False,
+    file_resource: Callable[[dict[str, Any]], Path | None] | None = None,
 ) -> Callable[[Callable[..., Any]], Tool]: ...
 
 
@@ -457,13 +481,13 @@ def tool(
     raw_schema: dict[str, Any] | None = None,
     timeout: float | None = None,
     is_parallel_safe: bool = False,
+    file_resource: Callable[[dict[str, Any]], Path | None] | None = None,
 ) -> Tool | Callable[[Callable[..., Any]], Tool]:
-    """@tool 装饰器：支持 @tool 与 @tool(name=..., description=..., params_model=...)。
+    """将函数声明为工具，支持直接使用 @tool 或传入配置。
 
-    schema 生成由 pydantic 驱动：参数类型支持 pydantic 全集（list/dict/Optional/嵌套等），
-    允许默认值；无标注参数与 *args/**kwargs 在装饰时抛 TypeError（明确失败）。
-    单独提供 raw_schema 时，工具接收通过 JSON Schema 校验的完整参数字典。
-    同时提供 params_model 时，参数还会经过 Pydantic 校验并按函数签名传入。
+    默认从带类型标注的固定参数生成模型，缺失标注或使用可变参数会在装饰时失败。
+    仅指定 raw_schema 时，函数接收通过 JSON Schema 校验的完整字典。
+    同时指定 params_model 时，还会进行模型校验，并按函数签名传参。
     """
 
     def decorator(f: Callable[..., Any]) -> Tool:
@@ -477,6 +501,7 @@ def tool(
             raw_schema=raw_schema,
             timeout=timeout,
             is_parallel_safe=is_parallel_safe,
+            file_resource=file_resource,
         )
 
     if func is None:

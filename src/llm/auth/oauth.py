@@ -1,4 +1,4 @@
-"""Google OAuth token 刷新。"""
+"""刷新 Google OAuth 令牌。"""
 
 from __future__ import annotations
 

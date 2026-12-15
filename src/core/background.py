@@ -1,4 +1,4 @@
-"""后台异步任务执行器与孤儿进程防御调度引擎。"""
+"""运行后台作业，限制输出缓冲区大小并在退出时清理子进程。"""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from core.message_queue import MessageQueue
 
 _ACTIVE_RUNNERS: weakref.WeakSet[BackgroundRunner] = weakref.WeakSet()
-MAX_STREAM_CAPTURE_BYTES = 256 * 1024  # 单流内存缓冲上限 256KB，防止失控子进程 OOM
+MAX_STREAM_CAPTURE_BYTES = 256 * 1024
 MAX_FINISHED_JOBS = 200
 
 
@@ -50,7 +50,7 @@ async def read_stream_bounded(
     *,
     chunk_size: int = 16_384,
 ) -> tuple[bytes, bool]:
-    """有界读取子进程异步流：达到内存上限后继续排空管道防死锁，但不无限增长内存。"""
+    """达到缓冲上限后继续读取并丢弃多余输出，防止子进程因管道写满而阻塞。"""
     if stream is None:
         return b"", False
     chunks: list[bytes] = []
@@ -75,7 +75,7 @@ async def read_stream_bounded(
 
 
 def _kill_process_tree(proc: asyncio.subprocess.Process | None) -> None:
-    """递归杀死子进程及其整个子进程树，防止孤儿进程遗留。"""
+    """终止子进程及其派生进程。"""
     if proc is None or proc.returncode is not None or not proc.pid:
         return
     with contextlib.suppress(Exception):
@@ -92,7 +92,7 @@ def _kill_process_tree(proc: asyncio.subprocess.Process | None) -> None:
 
 
 async def _akill_process_tree(proc: asyncio.subprocess.Process | None) -> None:
-    """异步安全地递归终止子进程树（Windows 下放到线程池避免阻塞事件循环）。"""
+    """在 Windows 上通过线程池终止进程树，避免阻塞事件循环。"""
     if proc is None or proc.returncode is not None or not proc.pid:
         return
     if os.name == "nt":
@@ -111,7 +111,7 @@ class BackgroundRunner:
         _ACTIVE_RUNNERS.add(self)
 
     def _sync_cleanup(self) -> None:
-        """进程退出时强制清理所有存活的子进程树，杜绝孤儿进程。"""
+        """进程退出时尝试清理仍在运行的子进程树。"""
         for job in self.jobs.values():
             if (
                 job.status == "running"
@@ -200,7 +200,7 @@ class BackgroundRunner:
         return job_id
 
     async def cancel_all(self) -> None:
-        """取消所有正在运行的后台子进程并递归杀死进程树。"""
+        """取消所有后台作业并清理对应的进程树。"""
         jobs_snapshot = [job for job in list(self.jobs.values()) if job.status == "running"]
         tasks: list[asyncio.Task[Any]] = []
         for job in jobs_snapshot:

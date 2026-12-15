@@ -29,6 +29,7 @@ from core.memory import MemoryStore
 from core.message_queue import MessageQueue, QueuedMessage
 from core.plugins import PluginManager
 from core.registry import ToolRegistry
+from core.scheduler.resources import WorkspaceLockManager
 from core.retry import AutoRetryPolicy
 from core.session import Session
 from core.skills import Skill, SkillManager
@@ -44,7 +45,7 @@ _UNSET: Any = object()
 
 @dataclass(frozen=True)
 class AgentConfig:
-    """结构化 Agent 运行时配置，用于收敛构造参数并在上层装配时复用。"""
+    """可在多个代理间复用的运行时配置。"""
 
     system_prompt: str | None = None
     model: str | None = None
@@ -72,8 +73,6 @@ class AgentConfig:
 class Agent:
     """装配运行时，协调输入钩子、核心循环、会话写入和事件订阅。"""
 
-    # ── 构造与装配 ──────────────────────────────────────────
-
     def __init__(
         self,
         *,
@@ -81,6 +80,7 @@ class Agent:
         tools: list[Tool],
         session: Session,
         config: AgentConfig | None = None,
+        lock_manager: WorkspaceLockManager | None = None,
         system_prompt: str | None = _UNSET,
         context_budget: int | None = _UNSET,
         keep_recent_tokens: int | None = _UNSET,
@@ -120,13 +120,15 @@ class Agent:
         )
         self.config = resolved
         self.llm = llm
-        self.model = resolved.model  # 缺省 inherit：None 时 llm.chat 用 LLM 自身配置
+        self.model = resolved.model  # 未指定模型时沿用客户端配置。
         self.session = session
-        self._system_prompt = resolved.system_prompt  # 保存，reset 重拼用
+        self._system_prompt = resolved.system_prompt
         self._current_signal: CancellationToken | None = None
         self._subscribers: list[Callable[[Event], Any]] = []
         self.hooks = HookRegistry()
-        self.registry = ToolRegistry()
+        self.registry = ToolRegistry(
+            lock_manager=lock_manager or WorkspaceLockManager.for_workspace(session.workspace)
+        )
         self.ecosystem = (
             resolved.ecosystem
             if resolved.ecosystem is not None
@@ -139,32 +141,32 @@ class Agent:
                 task_store=resolved.task_store,
             )
         )
-        self.retry_policy = resolved.retry_policy or AutoRetryPolicy()  # 大模型自动重试策略
+        self.retry_policy = resolved.retry_policy or AutoRetryPolicy()
         self.max_turns = resolved.max_turns
         self.message_queue = MessageQueue(
             steering_mode=resolved.steering_mode, followup_mode=resolved.followup_mode
-        )  # 动态干预消息队列 (Pi-style steer & followup)
+        )
         self.background_runner = BackgroundRunner(
             self.message_queue
-        )  # 后台异步执行器与孤儿进程防御调度引擎
+        )
         self._cancel_tasks: set[asyncio.Task[None]] = set()
 
-        self._register_tools(tools)  # ① 用户工具 + 生态内置工具与守卫
+        self._register_tools(tools)
         self.extension_manager = ExtensionManager(
             self, resolved.extension_dirs
-        )  # extension 装配
+        )
         self._extensions_loaded = False
         self.messages = self._init_messages(
             session, resolved.system_prompt
-        )  # ② 拼 system + 恢复
+        )
         self._base_system_messages = [m for m in self.messages if m.role == "system"]
         self._init_context(
             session,
             resolved.context_budget,
             resolved.keep_recent_tokens,
             resolved.context_manager_factory,
-        )  # ③ context 装配
-        self._register_hooks(resolved.hooks)  # ④ hooks 批量注册
+        )
+        self._register_hooks(resolved.hooks)
 
     @property
     def plugin_manager(self) -> PluginManager:
@@ -187,7 +189,7 @@ class Agent:
         return self.ecosystem.task_store
 
     def _register_tools(self, tools: list[Tool]) -> None:
-        """注册用户工具并挂载生态内置工具与守卫（撞名 ValueError）。"""
+        """先注册调用方提供的工具，挂载内置工具时若发现重名则抛出异常。"""
         for t in tools:
             self.registry.register(t)
         self.ecosystem.attach_to(self)
@@ -195,13 +197,13 @@ class Agent:
     def _init_messages(
         self, session: Session, system_prompt: str | None
     ) -> list[Message]:
-        """拼 system（Agent 配置 + 生态片段）+ 恢复 session 纯对话，合成初始 messages。"""
+        """根据当前配置重新生成系统提示，再接上会话当前分支的对话。"""
         parts = [
             p
             for p in (system_prompt or "", *self.ecosystem.system_prompt_sections())
             if p
         ]
-        messages = session.get_full_history_messages()  # 纯对话（不含 system）
+        messages = session.get_full_history_messages()
         if parts:
             messages.insert(0, Message(role="system", content="\n\n".join(parts)))
         return messages
@@ -213,7 +215,7 @@ class Agent:
         keep_recent_tokens: int | None,
         context_manager_factory: Callable[..., ContextManager],
     ) -> None:
-        """装配 context 管理（默认启用）：context_budget None → 用 ContextManager 默认 budget。"""
+        """初始化上下文管理器并恢复会话中的摘要缓存。"""
         self._ctx_bridge = ContextSessionBridge(session)
         self._ctx = context_manager_factory(
             llm=self.llm,
@@ -226,20 +228,15 @@ class Agent:
     def _register_hooks(
         self, hooks: Sequence[tuple[type, Callable[..., Any]]] | None
     ) -> None:
-        """构造时批量注册 hooks / 决策回调（对称 _register_tools）。"""
         for target, callback in hooks or []:
             self.hooks.register(target, callback)
 
-    # ── 公共 API ────────────────────────────────────────────
-
     @property
     def context_manager(self) -> ContextManager:
-        """底层上下文管理器。"""
         return self._ctx
 
     @property
     def skills(self) -> list[Skill]:
-        """动态获取当前注册的全部技能列表。"""
         return self.skill_manager.list()
 
     @property
@@ -253,7 +250,7 @@ class Agent:
         return self._current_signal is not None
 
     def abort(self) -> None:
-        """中止当前运行中的任务（取消流式输出，丢弃未完成半截文本并清空干预队列）。"""
+        """请求中止当前运行，清空排队消息并取消后台作业。"""
         if self._current_signal is not None:
             self._current_signal.cancel()
         self.message_queue.clear()
@@ -277,23 +274,21 @@ class Agent:
         return unsubscribe
 
     def steer(self, message: MessageContent) -> None:
-        """注入即时转向指令（在下一个安全点打断/干预模型执行路线）。"""
+        """在下一轮模型请求前补充要求。"""
         self.message_queue.add_steering(message)
 
     def follow_up(self, message: MessageContent) -> None:
-        """追加排队追问指令（在当前任务彻底完成后自动开启下一段任务）。"""
+        """当前任务结束后继续处理追问。"""
         self.message_queue.add_followup(message)
 
     def clear_queue(self) -> list[QueuedMessage]:
-        """清空当前排队的干预消息（包含 Steering 与 Follow-up），并返回被清除的消息列表。"""
+        """清空转向消息和追问，返回被移除的内容。"""
         return self.message_queue.clear()
 
     def _get_steering_messages(self) -> Sequence[MessageContent]:
-        """为底层循环提取当前排队的 steer 消息。"""
         return [m.content for m in self.message_queue.get_steering_messages()]
 
     def _get_follow_up_messages(self) -> Sequence[MessageContent]:
-        """为底层循环提取当前排队的 follow-up 消息。"""
         return [m.content for m in self.message_queue.get_followup_messages()]
 
     async def initialize(self) -> None:
@@ -402,12 +397,11 @@ class Agent:
         return end.final_text
 
     async def invoke_skill(self, name: str, instructions: str = "") -> str | None:
-        """显式调用：skill_manager.format_invocation 包装（未知名 ValueError）→
-        self.run(包装文本) 跑一轮。"""
+        """将指定技能的正文和附言组合成一次用户请求。"""
         return await self.run(self.skill_manager.format_invocation(name, instructions))
 
     def reset(self) -> None:
-        """清空对话（保留 system）。session 树清空 + 重载 memory 快照并重拼 system，清空干预队列。"""
+        """清空会话和干预队列，刷新记忆快照并重建系统提示。"""
         self.message_queue.clear()
         self.session.reset()
         self.ecosystem.reload_snapshots()
@@ -416,7 +410,7 @@ class Agent:
         self._ctx.reset()
 
     async def compact(self, instructions: str | None = None) -> None:
-        """手动触发压缩：无条件执行一次 compact 结构化摘要（写缓存 + 事件），不动 messages。"""
+        """手动生成摘要并更新缓存，保留完整对话历史。"""
         await self._ctx.compact(self.messages, instructions=instructions)
         info = self._ctx.pending_compaction
         if info is not None:
@@ -446,7 +440,7 @@ class Agent:
         message.content = entry.content
 
     async def _notify(self, event: Event) -> None:
-        """将生命周期事件安全广播给所有旁路订阅者（对标 Tau AgentHarness._notify）。"""
+        """通知所有订阅者，单个订阅者失败时继续分发。"""
         for sub in list(self._subscribers):
             with contextlib.suppress(Exception):
                 res = sub(event)

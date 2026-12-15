@@ -1,4 +1,4 @@
-"""编码助手安全审批 Hook：对高危命令或写操作执行前置确认门禁。"""
+"""根据审批策略在写文件和执行命令前请求确认。"""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ _DANGEROUS_COMMAND_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 
 def is_dangerous_command(command: str) -> bool:
-    """判断 shell 命令是否命中高危破坏性模式。"""
+    """检查命令是否匹配已知的高风险模式。"""
     return any(pattern.search(command) for pattern in _DANGEROUS_COMMAND_PATTERNS)
 
 
@@ -34,11 +34,9 @@ def make_approval_hook(
     policy: ApprovalPolicy = "safe",
     confirm_fn: ConfirmFn | None = None,
 ) -> Callable[[ToolCallHook], Any]:
-    """构建挂接在 `ToolCallHook` 上的审批回调函数。
+    """按策略决定是否请求确认。需要确认却未提供回调时，拒绝执行。
 
-    - `auto`：全部自动放行；
-    - `safe`：仅对高危破坏性 shell 命令请求确认（无确认回调时直接拦截）；
-    - `ask`：对所有写文件/编辑/命令执行请求确认（无确认回调时直接拦截）。
+    auto 直接放行，safe 仅确认匹配高风险模式的命令，ask 确认所有文件写入、编辑和命令执行。
     """
 
     async def approval_hook(hook: ToolCallHook) -> HookResult | None:
@@ -65,6 +63,13 @@ def make_approval_hook(
         decision = confirm_fn(hook)
         if inspect.isawaitable(decision):
             decision = await decision
+        if isinstance(decision, HookResult):
+            return decision
+        if isinstance(decision, tuple) and len(decision) == 2:
+            allowed, custom_reason = decision
+            if bool(allowed):
+                return None
+            return HookResult(block=True, reason=str(custom_reason or "Rejected by user"))
         if bool(decision):
             return None
         return HookResult(block=True, reason="Rejected by user")

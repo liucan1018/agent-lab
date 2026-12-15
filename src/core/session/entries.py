@@ -1,8 +1,4 @@
-"""Session entry definitions for the modular session subsystem.
-
-Provides 9 polymorphic discriminated entry types backed by Pydantic v2,
-supporting camelCase and snake_case aliasing and strict extra field rejection.
-"""
+"""按 type 区分会话条目，兼容驼峰和下划线字段名，拒绝未知字段。"""
 
 from __future__ import annotations
 
@@ -17,10 +13,7 @@ from llm.models import Message, MessageContent
 
 
 class BaseSessionEntry(BaseModel):
-    """会话树节点基类。
-
-    提供自增 ID、父节点指针、浮点时间戳，并开启 camelCase 互转与未知字段禁止。
-    """
+    """条目默认使用随机 UUID，parent_id 指向父节点，时间戳以秒为单位。"""
 
     model_config = ConfigDict(
         extra="forbid",
@@ -48,7 +41,7 @@ class SessionInfoEntry(BaseSessionEntry):
 
 
 class MessageEntry(BaseSessionEntry):
-    """包装 Agent 对话消息（User / Assistant / Tool 交互）。"""
+    """保存用户、助手或工具的一条消息。"""
 
     type: Literal["message"] = "message"
     message: Message
@@ -67,7 +60,7 @@ class MessageEntry(BaseSessionEntry):
 
 
 class ModelChangeEntry(BaseSessionEntry):
-    """记录运行时大模型变更（对标 Pi 原厂 modelId 字段）。"""
+    """记录模型切换。"""
 
     type: Literal["model_change", "modelChange"] = "model_change"
     model: str = Field(default="", alias="modelId")
@@ -79,7 +72,7 @@ class ModelChangeEntry(BaseSessionEntry):
 
 
 class ThinkingLevelChangeEntry(BaseSessionEntry):
-    """记录推理思考等级调整。"""
+    """记录推理强度的调整。"""
 
     type: Literal["thinking_level_change", "thinkingLevelChange"] = (
         "thinking_level_change"
@@ -88,7 +81,7 @@ class ThinkingLevelChangeEntry(BaseSessionEntry):
 
 
 class CompactionEntry(BaseSessionEntry):
-    """记录上下文压缩覆盖的条目 ID 清单与折叠摘要（对齐 Pi 原厂 firstKeptEntryId 与 tokensBefore）。"""
+    """记录摘要及其覆盖的条目，供恢复上下文时使用。"""
 
     type: Literal["compaction"] = "compaction"
     summary: str
@@ -115,14 +108,14 @@ class LabelEntry(BaseSessionEntry):
 
 
 class LeafEntry(BaseSessionEntry):
-    """指向当前分支活动叶节点的指针（分支切换仅需追加一条 LeafEntry，零文件重写）。"""
+    """追加此条目即可切换活动分支，原有节点全部保留。"""
 
     type: Literal["leaf"] = "leaf"
     leaf_id: str
 
 
 class CustomEntry(BaseSessionEntry):
-    """扩展与遥测隔离槽位。"""
+    """按命名空间保存扩展或遥测数据。"""
 
     type: Literal["custom"] = "custom"
     namespace: str | None = None
@@ -131,7 +124,7 @@ class CustomEntry(BaseSessionEntry):
 
 
 class CustomMessageEntry(BaseSessionEntry):
-    """扩展上下文注入消息条目（对标 Pi 原厂 CustomMessageEntry）。"""
+    """记录扩展注入上下文的消息及其展示选项。"""
 
     type: Literal["custom_message", "customMessage"] = "custom_message"
     custom_type: str = Field(default="custom", alias="customType")
@@ -141,7 +134,7 @@ class CustomMessageEntry(BaseSessionEntry):
 
 
 class SessionHeaderEntry(BaseSessionEntry):
-    """Pi 原厂会话头节点。"""
+    """兼容 Pi 会话文件中的版本和父会话信息。"""
 
     type: Literal["session"] = "session"
     version: int = 3

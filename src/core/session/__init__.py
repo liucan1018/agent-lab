@@ -1,5 +1,5 @@
 # pyright: reportAttributeAccessIssue=false
-"""Session package: entries, tree, state projection, storage abstractions, and Session manager."""
+"""会话条目、分支树、状态快照和存储接口。"""
 
 from __future__ import annotations
 
@@ -48,13 +48,13 @@ from .tree import (
 )
 
 __all__ = [
-    # Session manager & tree
+    # 会话与分支管理
     "Session",
     "SessionConflictError",
     "SessionTree",
     "SessionStore",
     "SessionMeta",
-    # Modular entries
+    # 会话条目
     "BaseSessionEntry",
     "SessionInfoEntry",
     "MessageEntry",
@@ -68,14 +68,14 @@ __all__ = [
     "CustomMessageEntry",
     "SessionHeaderEntry",
     "SessionEntry",
-    # Tree algorithms
+    # 树的索引和路径查询
     "SessionTreeError",
     "entries_by_id",
     "path_to_entry",
     "lowest_common_ancestor",
-    # Memory projection
+    # 内存状态快照
     "SessionState",
-    # Storage protocol & driver
+    # 存储接口与实现
     "SessionStorage",
     "InMemorySessionStorage",
     "JsonlSessionStorage",

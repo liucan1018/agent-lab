@@ -1,5 +1,5 @@
 # pyright: reportUnusedCallResult=false
-"""Locked, append-only session storage implementations and protocols."""
+"""提供内存和 JSONL 两种追加式会话存储。"""
 
 from __future__ import annotations
 
@@ -27,17 +27,14 @@ def _session_file_lock(path: Path, *, timeout: float = 10.0) -> FileLock:
 
 @runtime_checkable
 class SessionStorage(Protocol):
-    """纯异步只追加会话存储协议。
-
-    彻底废除全量重写 rewrite_history，保证历史记录发生即不可变。
-    """
+    """异步会话存储接口，按写入顺序读取条目。"""
 
     async def append(self, entry: SessionEntry) -> None:
         """追加单个条目到存储末尾。"""
         ...
 
     async def append_batch(self, entries: Sequence[SessionEntry]) -> None:
-        """原子追加一批条目到存储末尾。"""
+        """按给定顺序批量追加条目。"""
         ...
 
     async def read_all(self) -> list[SessionEntry]:
@@ -46,10 +43,7 @@ class SessionStorage(Protocol):
 
 
 class InMemorySessionStorage:
-    """纯内存只追加会话存储实现。
-
-    用于极速单元测试和无持久化需求的会话场景，协程安全。
-    """
+    """用协程锁保护内存中的会话条目。"""
 
     def __init__(self, initial_entries: Sequence[SessionEntry] | None = None) -> None:
         self._entries: list[SessionEntry] = list(initial_entries) if initial_entries else []
@@ -69,10 +63,7 @@ class InMemorySessionStorage:
 
 
 class JsonlSessionStorage:
-    """基于单文件行级追加的 SessionStorage 实现。
-
-    支持 `.{name}.lock` 跨进程文件锁，以及异常退出遗留 `.tmp` 碎片的自愈清理。
-    """
+    """使用跨进程文件锁串行读写 JSONL，并清理异常退出遗留的临时文件。"""
 
     def __init__(self, path: Path | str) -> None:
         self.path = Path(path).resolve()
@@ -130,7 +121,6 @@ class JsonlSessionStorage:
             yield
 
     async def append(self, entry: SessionEntry) -> None:
-        """追加单个条目到存储末尾。"""
         async with self._lock():
             self._remove_incomplete_temp()
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -144,7 +134,7 @@ class JsonlSessionStorage:
                 raise SessionJsonlError(f"Failed to append to {self.path}: {exc}") from exc
 
     async def append_batch(self, entries: Sequence[SessionEntry]) -> None:
-        """原子追加一批条目到存储末尾。"""
+        """持锁期间先序列化整批条目，写完后统一同步到磁盘。"""
         if not entries:
             return
         async with self._lock():
@@ -161,7 +151,6 @@ class JsonlSessionStorage:
                 raise SessionJsonlError(f"Failed to append batch to {self.path}: {exc}") from exc
 
     async def read_all(self) -> list[SessionEntry]:
-        """读取存储中所有按追加时序排列的历史条目。"""
         async with self._lock():
             self._remove_incomplete_temp()
             if not self.path.exists():
@@ -184,18 +173,14 @@ class JsonlSessionStorage:
                     entry = entry_from_json_line(line)
                     entries.append(entry)
                 except SessionJsonlError as exc:
-                    # 尾行撕裂容忍：如果是最后一行且前面已有有效条目，丢弃该损坏尾行（宽容兜底）
                     if _should_tolerate_tail_error(is_last, len(entries)):
                         break
                     raise exc
             return entries
 
 
-# ─── 私有辅助函数（对齐 Tau 内聚风格，置于模块末尾） ──────────────────────────
-
-
 def _should_tolerate_tail_error(is_last: bool, count: int) -> bool:
-    """尾行撕裂容忍：最后一行且前面已有有效条目时为 True。"""
+    """中断写入可能留下不完整的尾行，只有前面已有有效记录时才忽略它。"""
     return is_last and count > 0
 
 

@@ -1,4 +1,4 @@
-"""凭据文件的原子写入；调用方负责持有对应文件锁。"""
+"""原子写入凭据文件，由调用方持有对应的文件锁。"""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ def atomic_write_text(path: Path, text: str) -> None:
             try:
                 os.replace(temporary, path)
             except PermissionError as exc:
-                # Windows can deny a replacement while another handle is open.
+                # Windows 上其他进程持有的文件句柄可能暂时阻止替换。
                 if delay is None or getattr(exc, "winerror", None) not in {5, 32, 33}:
                     raise
                 time.sleep(delay)

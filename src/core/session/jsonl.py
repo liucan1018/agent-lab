@@ -1,9 +1,4 @@
-"""JSONL format serialization, parsing, and error definitions for session entries.
-
-对齐 Tau (tau_agent.session.jsonl) 架构设计：
-本模块纯粹负责 SessionEntry 与单行 JSONL 文本之间的双向序列化与反序列化，
-以及行格式异常定义。持久化驱动与文件锁已归位至 storage.py。
-"""
+"""负责单行 JSONL 与会话条目的转换，文件锁和批量读写由存储层处理。"""
 
 from __future__ import annotations
 
@@ -23,10 +18,7 @@ _ENTRY_ADAPTER: TypeAdapter[SessionEntry] = TypeAdapter(SessionEntry)
 
 
 def entry_to_json_line(entry: SessionEntry, assets_dir: Path | None = None) -> str:
-    """将 SessionEntry 序列化为单行 JSON 字符串（不带尾随换行符）。
-
-    若指定 assets_dir 且存在图片 Base64，自动执行资产溢出落盘并从 JSON 行中脱敏剔除。
-    """
+    """生成不带换行符的单行 JSON。指定资源目录时，将内联图片另存为文件，只保留引用。"""
     try:
         if assets_dir is not None and isinstance(entry, MessageEntry) and isinstance(entry.message.content, list):
             new_content = []
