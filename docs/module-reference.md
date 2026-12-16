@@ -49,7 +49,7 @@
 - **`ToolCall`**：
   - 字段：`id: str`, `name: str`, `args: dict[str, Any]`, `error: str | None = None`, `raw_arguments: Any = None`。
   - 校验 `args` 严格可 JSON 序列化（拒绝 `NaN`/`Inf`、循环引用、非字符串 key）；从外部 wire dict 反序列化时若 JSON 参数损坏，不抛异常而是记录 `error` 与 `raw_arguments`。
-  - `to_wire_dict()`（有错误时抛 `ValueError`）与 `to_history_wire_dict()`（历史回放允许保留字符串 `raw_arguments`）。
+  - `to_wire_dict()`（有错误时抛 `ValueError`）与 `to_history_wire_dict()`（历史回放允许保留字符串 `raw_arguments`）。详见[工具调用校验与序列化流程图](mermaid-diagram.svg)。
 - **`Response`**（`extra="forbid"`）：
   - 字段：`content: str`（`None` 自动归一化为 `""`）、`model: str`、`tool_calls: list[ToolCall] | None`、`reasoning_content: str | None`、`refusal: str | None`、`usage: dict[str, int] | None`、`finish_reason: str | None`。
   - `@property outcome -> TurnOutcome`；`to_message(role="assistant", stop_reason=None) -> Message`。
@@ -83,7 +83,7 @@
 - `StreamDoneEvent(message, usage)`
 - `StreamErrorEvent(error, stop_reason, exc)`（`stop_reason` 为 `"error"` 或 `"cancelled"`）
 
-[`StreamAccumulator.stream(source, signal=None)`](../src/llm/stream.py) 的事件顺序见 [流式聚合教程](study-notes.md#stream-accumulator)。
+[`StreamAccumulator.stream(source, signal=None)`](../src/llm/stream.py) 按 `index` 分别缓存各工具调用的参数片段。同一索引的片段按到达顺序拼接，源流正常结束后按索引升序组装调用。
 
 - 每个工具片段到达时产生 `ToolCallDeltaEvent`。源流正常耗尽且最终 `stop_reason == "tool_calls"` 时，为无 `error` 的调用逐一产生 `ToolCallDoneEvent`。正常读完后整轮只产生一次 `StreamDoneEvent`，包括被截断等非工具终态。
 - 普通请求异常和协作式取消转为 `StreamErrorEvent`，并尝试关闭底层异步流。外部任务取消引发的 `asyncio.CancelledError` 仍可向外传播。

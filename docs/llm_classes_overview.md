@@ -1,6 +1,6 @@
 # LLM 实现导读
 
-从 [src/llm](../src/llm/) 的客户端门面出发，按调用顺序查找配置、消息、事件、供应商适配和凭据解析的实现。配置默认值和供应商差异见 [模块与接口参考](module-reference.md)，交错工具片段的运行示例见 [流式聚合教程](study-notes.md#stream-accumulator)。
+从 [src/llm](../src/llm/) 的客户端门面出发，按调用顺序查找配置、消息、事件、供应商适配和凭据解析的实现。配置默认值和供应商差异见[模块与接口参考](module-reference.md)，工具参数片段的组装规则见[流式事件与聚合器](module-reference.md#stream-events)。
 
 ## 模块分层与协作总览
 
@@ -156,7 +156,7 @@ flowchart TD
 * **定位**：`stream.py` 内部控制流异常（继承自 `Exception`）。
 * **内部实现细节**：用于在 `StreamAccumulator.stream()` 检测到协作式取消信号时立即中断拉流循环，并统一进入 `fail(cancelled=True)` 构造取消终态事件。
 
-### `StreamAccumulator` — [stream.py](../src/llm/stream.py#L63) · [分片组装示例](study-notes.md#stream-accumulator)
+### `StreamAccumulator` — [stream.py](../src/llm/stream.py#L63) · [交错片段组装测试](../tests/test_stream.py#L54)
 * **定位**：模型层流式累加器与高阶事件转换器。
 * **对外封装的功能**：
   * `feed(chunk)`：消费单个 `StreamChunk` 或 `Response`，累积正文、推理内容、拒答说明、工具调用、`usage`、`finish_reason`，产出增量事件列表。

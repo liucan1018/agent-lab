@@ -113,10 +113,10 @@ asyncio.run(main())
 ```
 
 - 只需要最终文本时，用 `answer = await agent.run("请调用 multiply 计算 37 乘以 19")` 替换整个 `async for` 循环。两个入口各自启动一次运行。[终态表](docs/module-reference.md#agent-end) 列出了返回值与异常。
-- 运行时只在完整助手消息的 `metadata["stop_reason"] == "tool_calls"` 时派发工具。失败、阻断或截断的调用也会收到相同 ID 的结果。了解参数如何逐帧组装，见 [流式聚合示例](docs/study-notes.md#stream-accumulator)。
+- 运行时只在完整助手消息的 `metadata["stop_reason"] == "tool_calls"` 时派发工具。失败、阻断或截断的调用也会收到相同 ID 的结果。工具参数如何逐帧组装，见[流式事件与聚合器](docs/module-reference.md#stream-events)。
 - 长对话可为 `Agent` 设置 `context_budget=32_000, keep_recent_tokens=8_000`。估算超过 25,600 个 token 时先尝试缩短大工具输出，必要时摘要旧消息。两次运行之间也可调用 `await agent.compact("保留未解决的问题")`。压缩只改变[模型请求视图](docs/module-reference.md#context-manager)，完整分支仍可通过 `session.get_full_history_messages()` 读取。
 
-## 开发与阅读
+## 开发与测试
 
 ```powershell
 uv run --locked --offline pytest -q tests
@@ -126,8 +126,7 @@ uv run --locked --offline pytest -q tests
 | --- | --- |
 | 跟踪一次输入到会话落盘 | [架构与数据流](docs/architecture.md) · [追踪脚本](docs/examples/trace_tool_flow.py) |
 | 查询配置、事件、工具协议和 Web API | [模块与接口参考](docs/module-reference.md) |
+| 查看模型适配层的类与调用关系 | [LLM 实现导读](docs/llm_classes_overview.md) |
 | 修改代码、定位测试 | [开发与交接指南](docs/development.md) · [仓库约定](AGENTS.md) |
 | 开发工作台 | [前端开发与扩展](web/README.md#development) · [FastAPI 路由](src/agent_lab/web/server.py) |
 | 比较长上下文策略 | [τ-bench Retail 评测](eval/README.md) · [固定轨迹回放结果](eval/replay-results.md) |
-| 阅读源码和复习 | [离线学习笔记](docs/study-notes.md) · [LLM 实现导读](docs/llm_classes_overview.md) · [面试复习](docs/agent-lab-interview.md) |
-| 查阅历史产品设计 | [基于 v0.1.0 的需求评审稿](docs/product-requirements.md) · [Word 版](docs/agent-lab-prd.docx) |
